@@ -1,0 +1,33 @@
+name: unpack-source
+
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract zip files into source/
+        run: |
+          set -e
+          shopt -s nullglob
+          mkdir -p source
+          for z in *.zip; do
+            echo "extracting $z"
+            unzip -o "$z" -d source/
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A source
+          git rm -q --cached *.zip || true
+          rm -f *.zip
+          git add -A
+          git commit -m "فك السورس في مجلد source" || echo "nothing to commit"
+          git push
