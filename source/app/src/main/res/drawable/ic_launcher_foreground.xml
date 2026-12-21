@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's mark: a shield with a keyhole, drawn inside the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#34C8A6"
+        android:pathData="M54,26 L75,33 C75,33 75,61 54,79 C33,61 33,33 33,33 Z" />
+    <path
+        android:fillColor="#0B1B33"
+        android:pathData="M54,43 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0" />
+    <path
+        android:fillColor="#0B1B33"
+        android:pathData="M50,47 L58,47 L60,64 L48,64 Z" />
+</vector>

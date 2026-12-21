@@ -1,0 +1,270 @@
+package com.amaan.app
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Runs only on the monitored phone, with its knowledge: a permanent notification stays up the
+ * whole time this is active, and it can be turned off from the app's own settings at any time on
+ * this device. It never deletes or moves anything.
+ *
+ * Commands arrive over the relay (a signed socket, with polling as the fallback) and every reply
+ * goes back through [RemoteTransport]. Nothing is stored on the phone except the settings above.
+ */
+class GuardService : LifecycleService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var beaconJob: Job? = null
+    private var client: RelayClient? = null
+    private var channel: CommandChannel? = null
+    private var permissionReported = false
+
+    private fun granted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel("amaan_guard", "أمان", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel("amaan_alert", "أمان - تنبيهات", NotificationManager.IMPORTANCE_HIGH))
+
+        if (Settings(this).paired) startChannel()
+    }
+
+    /** Opens the command socket and the polling fallback. Safe to call twice. */
+    private fun startChannel() {
+        if (channel != null) return
+        val settings = Settings(this)
+        if (!settings.paired) return
+        val relay = RelayClient(this, settings)
+        client = relay
+        TransportHolder.current = RelayTransport(relay)
+        channel = CommandChannel(
+            ctx = this,
+            client = relay,
+            onCommand = { command -> execute(command) },
+            onRevoked = { onRevokedByParent() },
+        ).also { it.start() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        // Nothing runs on a phone where the person has not accepted the disclosure.
+        if (!ConsentStore(this).isActive) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val settings = Settings(this)
+        val name = settings.childName
+        val notif = NotificationCompat.Builder(this, "amaan_guard")
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentTitle("أمان شغال")
+            .setContentText("$name عارفة إن الجهاز ده متابَع من والدها")
+            .setOngoing(true)
+            .build()
+
+        // dataSync is always permitted. Location and camera are added only when this phone actually
+        // holds those permissions, because Android 14 kills a service that declares a type it may
+        // not use. A missing permission must never leave the phone silent.
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        }
+        if (granted(Manifest.permission.CAMERA)) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (Build.VERSION.SDK_INT >= 29) startForeground(11, notif, types) else startForeground(11, notif)
+
+        if (!settings.paired) {
+            alert("الجهاز لسه مش مربوط. اربطيه من شاشة التطبيق الأول.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // Pairing can happen after this service was created, so make sure the channel is up.
+        startChannel()
+
+        // First contact right after pairing: the parent should see this phone immediately, not
+        // after the next beacon interval.
+        if (settings.paired) {
+            GuardWatchdog.schedule(this)
+            scope.launch {
+                runCatching { TransportHolder.current.sendStatus(DeviceStatus.read(this@GuardService)) }
+                if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                    runCatching { LocationTools.current(this@GuardService)?.let { TransportHolder.current.sendLocation(it) } }
+                }
+            }
+        }
+
+        // A pulled permission is the quietest way protection dies, so the parent hears about it.
+        if (!permissionReported) {
+            permissionReported = true
+            if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                alert("إذن الموقع مش ممنوح — أوامر الموقع هترجع بخطأ لحد ما تسمحي بيه.")
+                scope.launch { TransportHolder.current.sendAlert("permission_missing", "إذن الموقع مش ممنوح على فون ${settings.childName}") }
+            } else if (!granted(Manifest.permission.CAMERA)) {
+                scope.launch { TransportHolder.current.sendAlert("permission_missing", "إذن الكاميرا مش ممنوح على فون ${settings.childName}") }
+            }
+        }
+
+        if (settings.geofenceArmed && settings.geofenceRadius > 0f) {
+            GeofenceTools.arm(this, settings.geofenceLat.toDouble(), settings.geofenceLng.toDouble(), settings.geofenceRadius) {}
+        }
+        if (beaconJob?.isActive != true) beaconJob = scope.launch { beacon() }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        channel?.stop()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    /**
+     * Swiping the app out of recents must not stop protection. With stopWithTask="false" in the
+     * manifest the service keeps running, and START_STICKY brings it back if the system kills it.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun alert(text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify((0..100000).random(), NotificationCompat.Builder(this, "amaan_alert")
+            .setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("أمان").setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).build())
+    }
+
+    private suspend fun beacon() {
+        while (currentCoroutineContext().isActive) {
+            val settings = Settings(this)
+            val minutes = settings.beaconMinutes
+            if (minutes <= 0) {
+                delay(60_000)
+                continue
+            }
+            delay(minutes * 60_000L)
+            if (!settings.paired) continue
+            TransportHolder.current.sendStatus(DeviceStatus.read(this))
+            LocationTools.current(this)?.let { TransportHolder.current.sendLocation(it) }
+        }
+    }
+
+    /** The parent revoked this device from their app. Nothing on this phone can do it alone. */
+    private fun onRevokedByParent() {
+        val settings = Settings(this)
+        settings.unpair()
+        settings.guardOn = false
+        settings.notice = "اتلغى الربط من تطبيق والدك"
+        stopSelf()
+    }
+
+    /** The one place a command is carried out. */
+    suspend fun execute(command: Command) {
+        val settings = Settings(this)
+        when (command) {
+            is Command.Status -> TransportHolder.current.sendStatus(DeviceStatus.read(this))
+
+            is Command.Location -> {
+                val loc = LocationTools.current(this)
+                if (loc != null) TransportHolder.current.sendLocation(loc)
+                else TransportHolder.current.sendAlert("error", "تعذر تحديد موقع ${settings.childName} دلوقتي.")
+            }
+
+            is Command.Stream -> {
+                if (!command.on) {
+                    Streamer.stop()
+                    TransportHolder.current.sendAlert("stream", "البث اتوقف.")
+                } else if (!settings.streamAllowed) {
+                    TransportHolder.current.sendAlert("stream_blocked", "البث مقفول من إعدادات الفون — مردش.")
+                    throw IgnoredCommand("بث الكاميرا مقفول من إعدادات الفون")
+                } else if (!Streamer.start(this, this, front = true)) {
+                    throw IgnoredCommand("بث الكاميرا شغال دلوقتي — استنى يخلص أو وقّفه")
+                } else {
+                    alert("📹 بث الكاميرا شغال دلوقتي")
+                    TransportHolder.current.sendAlert("stream", "بدأ بث الكاميرا (٣٠ ثانية).")
+                }
+            }
+
+            is Command.Photo -> {
+                if (Streamer.isRunning) throw IgnoredCommand("بث الكاميرا شغال دلوقتي — استنى يخلص أو وقّفه")
+                // A camera the parent can open without this phone agreeing is not acceptable. Until
+                // the phone's own approve/decline path ships, photo requests stay off by default and
+                // the parent is told why instead of the phone silently taking a picture.
+                if (!settings.photoRequestsAllowed) {
+                    runCatching {
+                        TransportHolder.current.sendAlert(
+                            "photo_blocked",
+                            "طلب صورة وصل لفون ${settings.childName} بس الكاميرا مقفولة من إعدادات الفون — مردش عليه.",
+                        )
+                    }
+                    throw IgnoredCommand("طلبات الصور مقفولة من إعدادات الفون")
+                }
+                alert("📸 بيتم التقاط صورة دلوقتي لأن والدك طلبها")
+                val file = CameraTools.capture(this, this, command.front)
+                if (file != null) {
+                    TransportHolder.current.sendPhoto(file, if (command.front) "front" else "back")
+                } else {
+                    val why = CameraTools.lastError.ifBlank { "سبب غير معروف" }
+                    TransportHolder.current.sendAlert("error", "الكاميرا مش راضية تصور: $why")
+                }
+            }
+
+            is Command.SetZone -> {
+                val centre = if (command.lat != 0.0 || command.lon != 0.0) {
+                    android.location.Location("relay").apply { latitude = command.lat; longitude = command.lon }
+                } else {
+                    LocationTools.current(this)
+                }
+                if (centre == null) {
+                    TransportHolder.current.sendAlert("error", "محتاج أعرف موقعها الحالي الأول عشان أحدد النطاق.")
+                    return
+                }
+                settings.geofenceLat = centre.latitude.toFloat()
+                settings.geofenceLng = centre.longitude.toFloat()
+                settings.geofenceRadius = command.radiusMeters
+                settings.geofenceArmed = true
+                GeofenceTools.arm(this, centre.latitude, centre.longitude, command.radiusMeters) { ok ->
+                    val transport = TransportHolder.current
+                    scope.launch {
+                        if (ok) transport.sendAlert("zone_set", "تم تحديد نطاق أمان ${command.radiusMeters.toInt()} متر حوالين مكانها دلوقتي.")
+                        else transport.sendAlert("error", "حصلت مشكلة في تحديد النطاق، جرب تاني.")
+                    }
+                }
+            }
+
+            is Command.ClearZone -> {
+                settings.geofenceArmed = false
+                GeofenceTools.disarm(this) { scope.launch { TransportHolder.current.sendAlert("zone_cleared", "اتشال النطاق الجغرافي.") } }
+            }
+
+            is Command.Help -> TransportHolder.current.sendAlert("help", Router.HELP_TEXT)
+
+            is Command.StopGuard -> {
+                settings.guardOn = false
+                settings.notice = "الحماية اتوقفت بموافقة والدك"
+                TransportHolder.current.sendAlert("protection_off", "الحماية اتوقفت بموافقة والدك على فون ${settings.childName}")
+                stopSelf()
+            }
+        }
+    }
+}
