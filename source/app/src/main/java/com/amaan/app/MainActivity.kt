@@ -193,6 +193,8 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
         s.guardOn = on; guardOn = on
         val svc = Intent(act, GuardService::class.java)
         if (on) {
+            // The foreground type is chosen inside GuardService.onStartCommand: location always,
+            // camera only while a capture or a stream runs. Nothing here asks for dataSync.
             if (Build.VERSION.SDK_INT >= 26) act.startForegroundService(svc) else act.startService(svc)
             GuardWatchdog.schedule(act)
         } else {

@@ -36,6 +36,8 @@ class GuardService : LifecycleService() {
     private var client: RelayClient? = null
     private var channel: CommandChannel? = null
     private var permissionReported = false
+    private var notification: Notification? = null
+    private var foregroundTypes = 0
 
     private fun granted(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
@@ -82,17 +84,23 @@ class GuardService : LifecycleService() {
             .setOngoing(true)
             .build()
 
-        // dataSync is always permitted. Location and camera are added only when this phone actually
-        // holds those permissions, because Android 14 kills a service that declares a type it may
-        // not use. A missing permission must never leave the phone silent.
-        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        // Android 15 refuses a dataSync foreground service started from a BOOT_COMPLETED receiver,
+        // and caps dataSync at six hours in twenty-four, after which the system stops the service
+        // through onTimeout. Either one ends protection silently, so this is a location service now:
+        // location has no time cap, and it may start from a boot or alarm broadcast because this app
+        // holds ACCESS_BACKGROUND_LOCATION. The camera type is added only while a capture or a
+        // stream is actually running (withCameraType / holdCameraForStream).
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION) && !granted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            // Without a location permission there is no foreground type this app may legally hold,
+            // so the service cannot stay up. Say it out loud instead of going quiet.
+            val why = "الحماية اتوقفت مؤقتًا: إذن الموقع مش ممنوح على فون $name"
+            runCatching { StopReporter.report(this, why) }
+            alert(why)
+            stopSelf()
+            return START_NOT_STICKY
         }
-        if (granted(Manifest.permission.CAMERA)) {
-            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        }
-        if (Build.VERSION.SDK_INT >= 29) startForeground(11, notif, types) else startForeground(11, notif)
+        notification = notif
+        raiseForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
 
         if (!settings.paired) {
             alert("الجهاز لسه مش مربوط. اربطيه من شاشة التطبيق الأول.")
@@ -151,6 +159,62 @@ class GuardService : LifecycleService() {
         super.onTaskRemoved(rootIntent)
     }
 
+    /**
+     * Holds the foreground types this service currently runs with. Changing them means calling
+     * startForeground again with the same notification, which is the only way a service may add or
+     * drop a type.
+     */
+    private fun raiseForeground(types: Int) {
+        foregroundTypes = types
+        val notif = notification ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(11, notif, types) else startForeground(11, notif)
+        }
+    }
+
+    /**
+     * A capture needs the camera type while it runs and only then: a service that holds the camera
+     * type for its whole life is exactly what Android 14 refuses to start from the background.
+     */
+    private suspend fun <T> withCameraType(block: suspend () -> T): T {
+        if (granted(Manifest.permission.CAMERA)) {
+            raiseForeground(foregroundTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        }
+        return try {
+            block()
+        } finally {
+            raiseForeground(foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA.inv())
+        }
+    }
+
+    /** A stream outlives the command that started it, so its camera type is held until it ends. */
+    private fun holdCameraForStream() {
+        if (!granted(Manifest.permission.CAMERA)) return
+        raiseForeground(foregroundTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        scope.launch {
+            while (Streamer.isRunning) delay(1_000)
+            raiseForeground(foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA.inv())
+        }
+    }
+
+    /**
+     * Android 14 and 15 call this when the system stops a foreground service that ran past a
+     * platform limit. Ignoring it is how protection disappears without a word, so the service stops
+     * itself cleanly, tells the parent, and re-arms the watchdog that brings it back.
+     */
+    override fun onTimeout(startId: Int) = onForegroundTimeout()
+
+    override fun onTimeout(startId: Int, fgsType: Int) = onForegroundTimeout()
+
+    private fun onForegroundTimeout() {
+        val settings = Settings(this)
+        val message = "الحماية اتوقفت مؤقتًا على فون ${settings.childName}: النظام وقّف الخدمة، وهترجع لوحدها."
+        settings.notice = message
+        runCatching { StopReporter.report(this, message) }
+        GuardWatchdog.schedule(this)
+        stopSelf()
+    }
+
     private fun alert(text: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify((0..100000).random(), NotificationCompat.Builder(this, "amaan_alert")
@@ -204,6 +268,7 @@ class GuardService : LifecycleService() {
                 } else if (!Streamer.start(this, this, front = true)) {
                     throw IgnoredCommand("بث الكاميرا شغال دلوقتي — استنى يخلص أو وقّفه")
                 } else {
+                    holdCameraForStream()
                     alert("📹 بث الكاميرا شغال دلوقتي")
                     TransportHolder.current.sendAlert("stream", "بدأ بث الكاميرا (٣٠ ثانية).")
                 }
@@ -224,7 +289,7 @@ class GuardService : LifecycleService() {
                     throw IgnoredCommand("طلبات الصور مقفولة من إعدادات الفون")
                 }
                 alert("📸 بيتم التقاط صورة دلوقتي لأن والدك طلبها")
-                val file = CameraTools.capture(this, this, command.front)
+                val file = withCameraType { CameraTools.capture(this, this, command.front) }
                 if (file != null) {
                     val kind = if (command.front) "front" else "back"
                     val delivered = TransportHolder.current.sendPhoto(file, kind)

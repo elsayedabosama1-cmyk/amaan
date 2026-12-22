@@ -41,9 +41,13 @@ object GuardWatchdog {
         return runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
     }
 
-    fun schedule(ctx: Context) {
+    /**
+     * Arms the next wake. [afterMs] is how long from now it should fire: the regular interval by
+     * default, or a shorter delay when something just dropped the service (a reboot, an update).
+     */
+    fun schedule(ctx: Context, afterMs: Long = INTERVAL_MS) {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val at = SystemClock.elapsedRealtime() + INTERVAL_MS
+        val at = SystemClock.elapsedRealtime() + afterMs
         val pi = pending(ctx)
         runCatching {
             if (Build.VERSION.SDK_INT >= 31 && am.canScheduleExactAlarms()) {
@@ -62,14 +66,15 @@ object GuardWatchdog {
 
 class WatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent?) {
+        if (!ConsentStore(ctx).isActive) return
         val settings = Settings(ctx)
         if (!settings.paired || !settings.guardOn) return
+        // Re-arm first: a start the platform refuses must never break the chain, and a watchdog that
+        // stops re-arming after one refused start is not a watchdog.
+        GuardWatchdog.schedule(ctx)
         runCatching {
             val svc = Intent(ctx, GuardService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
         }
-        // Re-arm whatever happened above: a watchdog that stops re-arming after one refused start
-        // is not a watchdog.
-        GuardWatchdog.schedule(ctx)
     }
 }
