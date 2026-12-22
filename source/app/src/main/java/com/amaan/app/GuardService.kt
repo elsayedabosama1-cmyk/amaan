@@ -103,6 +103,9 @@ class GuardService : LifecycleService() {
         // Pairing can happen after this service was created, so make sure the channel is up.
         startChannel()
 
+        // Anything the phone could not send while it was offline (a stop notice, for one) goes out now.
+        StopReporter.flush(this)
+
         // First contact right after pairing: the parent should see this phone immediately, not
         // after the next beacon interval.
         if (settings.paired) {
