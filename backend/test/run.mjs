@@ -9,11 +9,36 @@ db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
 class Stmt {
   constructor(sql) { this.sql = sql; this.args = []; }
   bind(...args) { this.args = args; return this; }
-  first() { return db.prepare(this.sql).get(...this.args) ?? null; }
+  // A plain read of a pair code is answered from a snapshot taken now but delivered a moment later.
+  // That is how two real requests in two D1 isolates behave: both read used_at = NULL, then both
+  // write. Without it a single-threaded test can never reach the race the fix is about.
+  first() {
+    const row = db.prepare(this.sql).get(...this.args) ?? null;
+    if (/^\s*SELECT/i.test(this.sql) && /pair_codes/i.test(this.sql)) {
+      return new Promise((resolve) => setTimeout(() => resolve(row), 20));
+    }
+    return row;
+  }
   all() { return { results: db.prepare(this.sql).all(...this.args) }; }
   run() { const r = db.prepare(this.sql).run(...this.args); return { meta: { changes: r.changes } }; }
 }
-const env = { DB: { prepare: (sql) => new Stmt(sql) } };
+// D1 runs a batch inside one transaction; so does the shim, so a failed statement rolls the rest back.
+const env = {
+  DB: {
+    prepare: (sql) => new Stmt(sql),
+    batch(stmts) {
+      db.exec("BEGIN");
+      try {
+        const out = stmts.map((s) => s.run());
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+  },
+};
 
 const enc = new TextEncoder();
 const b64u = (bytes) => Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -139,6 +164,370 @@ r = await call(parent, "DELETE", "/v1/account");
 check("account delete succeeds", r.status === 200 && r.body.deleted === true, JSON.stringify(r.body));
 r = await call(parent, "GET", "/v1/children");
 check("deleted device is refused", r.status === 401 || r.status === 403, String(r.status));
+
+
+/* ============================================================================
+ * Security review additions (items 1-7 of the review request).
+ * Everything below runs against the same in-memory D1 and the same worker.
+ * ========================================================================== */
+
+const rowsOf = (sql, ...args) => db.prepare(sql).all(...args);
+
+async function signedHeaders(dev, method, path, bytes) {
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const message = `${method}\n${path}\n${await sha256Hex(bytes)}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.kp.privateKey, enc.encode(message)));
+  return { "x-amaan-device": dev.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": sig };
+}
+
+
+
+async function household() {
+  const p = await device();
+  const reg = await call(p, "POST", "/v1/register", { role: "parent", name: "بيت", pubkey: p.pubkey });
+  const codeRes = await call(p, "POST", "/v1/pair/code", { role: "parent" });
+  return { parent: p, householdId: reg.body.household_id, code: codeRes.body.code };
+}
+
+// Household A was deleted at the end of section 8, so the review sections get their own household
+// with one paired child.
+const revHh = await household();
+const revParent = revHh.parent;
+const revChild = await device();
+await call(revChild, "POST", "/v1/register", { role: "child", name: "طفل المراجعة", pubkey: revChild.pubkey });
+const revPair = await call(revChild, "POST", "/v1/pair/claim", { code: revHh.code });
+
+
+// ---------------------------------------------------------------- 9. /v1/ws/child must be authenticated
+async function wsAttempt(dev, { sign = true, tamper = false, role = "child" } = {}) {
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const message = `GET\n/v1/ws/child\n${await sha256Hex(new Uint8Array(0))}\n${ts}\n${nonce}`;
+  let sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.kp.privateKey, enc.encode(message)));
+  if (tamper) sig = b64u(new Uint8Array(64).fill(7));
+  const headers = {
+    Upgrade: "websocket",
+    Connection: "Upgrade",
+    "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+    "sec-websocket-version": "13",
+  };
+  if (sign) Object.assign(headers, {
+    "x-amaan-device": dev.id,
+    "x-amaan-ts": String(ts),
+    "x-amaan-nonce": nonce,
+    "x-amaan-sig": sig,
+  });
+  const res = await worker.fetch(new Request("https://relay.test/v1/ws/child", { headers }), env, {});
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  return { status: res.status, body, nonce };
+}
+
+r = await wsAttempt(revChild, { sign: false });
+check("ws: unsigned handshake is refused", r.status === 401 && r.body.error === "missing_headers", JSON.stringify(r.body));
+r = await wsAttempt(revChild, { tamper: true });
+check("ws: bad signature is refused", r.status === 401 && r.body.error === "bad_signature", JSON.stringify(r.body));
+r = await wsAttempt(revParent, {});
+check("ws: parent device cannot open the child socket", r.status === 403 && r.body.error === "child_only", JSON.stringify(r.body));
+
+// A valid handshake must get through authentication. node has no WebSocketPair and its Response
+// rejects status 101, so both are stubbed for this one call; that is the only reason for the shim.
+const RealResponse = globalThis.Response;
+class UpgradeResponse {
+  constructor(body, init = {}) {
+    this._body = body;
+    this.status = init.status ?? 200;
+    this.headers = init.headers || {};
+    this.webSocket = init.webSocket || null;
+  }
+  async text() { return this._body == null ? "" : String(this._body); }
+  async json() { return JSON.parse(await this.text()); }
+}
+globalThis.Response = UpgradeResponse;
+globalThis.WebSocketPair = class {
+  constructor() {
+    const socket = () => ({ accept() {}, addEventListener() {}, send() {}, close() {} });
+    this[0] = socket();
+    this[1] = socket();
+  }
+};
+r = await wsAttempt(revChild, {});
+const wsNonceStored = rowsOf("SELECT 1 AS x FROM nonces WHERE device_id = ? AND nonce = ?", revChild.id, r.nonce).length;
+globalThis.Response = RealResponse;
+delete globalThis.WebSocketPair;
+check("ws: a signed handshake is accepted (101)", r.status === 101, String(r.status));
+check("ws: the accepted handshake consumed its nonce", wsNonceStored === 1, String(wsNonceStored));
+
+// ---------------------------------------------------------------- 10. a pairing code cannot be spent twice
+const hh2 = await household();
+const child2 = await device();
+await call(child2, "POST", "/v1/register", { role: "child", name: "طفل", pubkey: child2.pubkey });
+const both = await Promise.all([
+  call(child2, "POST", "/v1/pair/claim", { code: hh2.code }),
+  call(child2, "POST", "/v1/pair/claim", { code: hh2.code }),
+]);
+const wins = both.filter((x) => x.status === 200).length;
+const losses = both.filter((x) => x.status === 409 || x.status === 410).length;
+check("pairing: two simultaneous claims, exactly one wins", wins === 1 && losses === 1, JSON.stringify(both.map((x) => [x.status, x.body && x.body.error])));
+const bindings = rowsOf("SELECT id FROM device_bindings WHERE device_id = ? AND household_id = ?", child2.id, hh2.householdId);
+check("pairing: exactly one binding row exists", bindings.length === 1, String(bindings.length));
+
+// Two different children racing for one code: still only one household child.
+const hh3 = await household();
+const kidA = await device();
+const kidB = await device();
+await call(kidA, "POST", "/v1/register", { role: "child", name: "أ", pubkey: kidA.pubkey });
+await call(kidB, "POST", "/v1/register", { role: "child", name: "ب", pubkey: kidB.pubkey });
+const race = await Promise.all([
+  call(kidA, "POST", "/v1/pair/claim", { code: hh3.code }),
+  call(kidB, "POST", "/v1/pair/claim", { code: hh3.code }),
+]);
+const kidsInHh3 = rowsOf("SELECT id FROM devices WHERE household_id = ? AND role = 'child'", hh3.householdId);
+check("pairing: two children racing, one child lands in the household", race.filter((x) => x.status === 200).length === 1 && kidsInHh3.length === 1, JSON.stringify(race.map((x) => [x.status, x.body && x.body.error])));
+
+// ---------------------------------------------------------------- 11. concurrent acks change the row once
+const cmd = await call(hh2.parent, "POST", "/v1/command", { device_id: child2.id, type: "photo_back" });
+const cmdId2 = cmd.body.id;
+await call(child2, "GET", "/v1/command/next");
+const acks = await Promise.all([
+  call(child2, "POST", "/v1/command/ack", { id: cmdId2, status: "executed" }),
+  call(child2, "POST", "/v1/command/ack", { id: cmdId2, status: "executed" }),
+]);
+const changed = acks.reduce((n, x) => n + (x.body && x.body.changed ? x.body.changed : 0), 0);
+check("ack: two simultaneous acks change the row exactly once", changed === 1, String(changed));
+
+// ---------------------------------------------------------------- 12. access control matrix
+r = await call(revChild, "POST", "/v1/command", { device_id: revChild.id, type: "location" });
+check("acl: child cannot queue commands", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+r = await call(revChild, "GET", "/v1/children");
+check("acl: child cannot list children", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+r = await call(revChild, "GET", "/v1/events?since=0");
+check("acl: child cannot read household events", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+r = await call(revChild, "GET", "/v1/household");
+check("acl: child cannot read household info", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+r = await call(revChild, "DELETE", "/v1/account");
+check("acl: child cannot delete the household", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+r = await call(hh2.parent, "GET", "/v1/command/next");
+check("acl: parent cannot poll the child command queue", r.status === 403 && r.body.error === "child_only", JSON.stringify(r.body));
+r = await call(hh2.parent, "POST", "/v1/event", { type: "status", battery: 1 });
+check("acl: parent cannot post child events", r.status === 403 && r.body.error === "child_only", JSON.stringify(r.body));
+
+const ghost = await device();
+r = await call(ghost, "GET", "/v1/children");
+check("acl: an unregistered device is refused", r.status === 401 && r.body.error === "unknown_device", JSON.stringify(r.body));
+
+const revokedKid = await device();
+await call(revokedKid, "POST", "/v1/register", { role: "child", name: "ملغي", pubkey: revokedKid.pubkey });
+db.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").run(Date.now(), revokedKid.id);
+r = await call(revokedKid, "GET", "/v1/command/next");
+check("acl: a revoked device is refused", r.status === 403 && r.body.error === "device_revoked", JSON.stringify(r.body));
+
+// replay of a whole signed request, not just a nonce
+const replayNonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+const first = await call(hh2.parent, "GET", "/v1/children", undefined, { nonce: replayNonce });
+const second = await call(hh2.parent, "GET", "/v1/children", undefined, { nonce: replayNonce });
+check("replay: the same signed request twice is refused the second time", first.status === 200 && second.status === 409, `${first.status}/${second.status}`);
+
+// a signature made by one device but claimed by another
+{
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const message = `GET\n/v1/children\n${await sha256Hex(new Uint8Array(0))}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, child2.kp.privateKey, enc.encode(message)));
+  const res = await worker.fetch(new Request("https://relay.test/v1/children", {
+    headers: { "x-amaan-device": hh2.parent.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": sig },
+  }), env, {});
+  const body = await res.json();
+  check("acl: a signature from another device does not authenticate", res.status === 401 && body.error === "bad_signature", JSON.stringify(body));
+}
+
+// ---------------------------------------------------------------- 13. household isolation, deeper
+r = await call(hh2.parent, "GET", "/v1/events?since=0");
+check("isolation: another household sees none of household A's events", r.status === 200 && r.body.events.every((e) => e.device_id === child2.id), JSON.stringify(r.body).slice(0, 120));
+r = await call(hh2.parent, "GET", "/v1/household");
+check("isolation: household info names only its own household", r.body.household_id === hh2.householdId, JSON.stringify(r.body));
+r = await call(hh2.parent, "POST", "/v1/command/ack", { id: cmdId2, status: "failed" });
+check("isolation: another household cannot ack this household's command", r.status === 200 && r.body.changed === 0, JSON.stringify(r.body));
+
+// ---------------------------------------------------------------- 14. photos: limits and exact bytes
+const bigBytes = new Uint8Array(400 * 1024 + 1);
+async function putPhoto(dev, bytes, kind = "back") {
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const msg = `PUT\n/v1/photo\n${await sha256Hex(bytes)}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.kp.privateKey, enc.encode(msg)));
+  const res = await worker.fetch(new Request("https://relay.test/v1/photo", {
+    method: "PUT",
+    headers: { "x-amaan-device": dev.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": sig, "x-amaan-kind": kind, "content-type": "image/jpeg" },
+    body: bytes,
+  }), env, {});
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  return { status: res.status, body };
+}
+r = await putPhoto(child2, bigBytes);
+check("photos: a photo over the limit is refused with 413", r.status === 413 && r.body.error === "photo_too_large", JSON.stringify(r.body));
+r = await putPhoto(child2, new Uint8Array(0));
+check("photos: an empty photo is refused", r.status === 400 && r.body.error === "empty_photo", JSON.stringify(r.body));
+
+const exact = new Uint8Array(1024);
+for (let i = 0; i < exact.length; i++) exact[i] = (i * 37 + 11) & 0xff;
+r = await putPhoto(child2, exact, "front");
+const photoId2 = r.body.id;
+const fetched = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + photoId2, {
+  headers: await signedHeaders(hh2.parent, "GET", "/v1/photo?id=" + photoId2, new Uint8Array(0)),
+}), env, {});
+const gotBytes = new Uint8Array(await fetched.arrayBuffer());
+check("photos: the stored bytes come back byte for byte", fetched.status === 200 && gotBytes.length === exact.length && gotBytes.every((b, i) => b === exact[i]), `${fetched.status}/${gotBytes.length}`);
+check("photos: the kind header survives the round trip", fetched.headers.get("x-amaan-kind") === "front", String(fetched.headers.get("x-amaan-kind")));
+const fetchRow = rowsOf("SELECT fetched_at FROM photos WHERE id = ?", photoId2)[0];
+check("photos: fetching marks the photo as fetched", !!(fetchRow && fetchRow.fetched_at), JSON.stringify(fetchRow));
+
+const childFetch = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + photoId2, {
+  headers: await signedHeaders(child2, "GET", "/v1/photo?id=" + photoId2, new Uint8Array(0)),
+}), env, {});
+check("photos: a child device cannot fetch photos", childFetch.status === 403, String(childFetch.status));
+
+// ---------------------------------------------------------------- 15. account deletion really removes everything
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحذف", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "photo_back" });
+  await call(kid, "GET", "/v1/command/next");
+  await call(kid, "POST", "/v1/event", { type: "status", battery: 42, locked: false, ts: Date.now() });
+  await call(kid, "POST", "/v1/event", { type: "location", lat: 30.1, lon: 31.2, accuracy: 5, ts: Date.now() });
+  await putPhoto(kid, new Uint8Array([1, 2, 3, 4]));
+  db.prepare("INSERT INTO safe_zones (device_id, household_id, lat, lon, radius_m, armed, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(kid.id, hh.householdId, 30.1, 31.2, 300, 1, Date.now());
+  const before = {
+    devices: rowsOf("SELECT id FROM devices WHERE household_id = ?", hh.householdId).length,
+    events: rowsOf("SELECT id FROM events WHERE household_id = ?", hh.householdId).length,
+    photos: rowsOf("SELECT id FROM photos WHERE household_id = ?", hh.householdId).length,
+    commands: rowsOf("SELECT id FROM commands WHERE household_id = ?", hh.householdId).length,
+    locations: rowsOf("SELECT id FROM locations WHERE household_id = ?", hh.householdId).length,
+    status: rowsOf("SELECT device_id FROM device_status WHERE household_id = ?", hh.householdId).length,
+  };
+  check("deletion: the household has data before deleting", before.devices === 2 && before.events >= 2 && before.photos === 1 && before.commands === 1 && before.locations === 1 && before.status === 1, JSON.stringify(before));
+
+  r = await call(hh.parent, "DELETE", "/v1/account");
+  check("deletion: the call succeeds", r.status === 200 && r.body.deleted === true, JSON.stringify(r.body));
+
+  const left = {
+    households: rowsOf("SELECT id FROM households WHERE id = ?", hh.householdId).length,
+    devices: rowsOf("SELECT id FROM devices WHERE household_id = ? OR id = ? OR id = ?", hh.householdId, hh.parent.id, kid.id).length,
+    device_keys: rowsOf("SELECT device_id FROM device_keys WHERE device_id = ? OR device_id = ?", hh.parent.id, kid.id).length,
+    device_bindings: rowsOf("SELECT id FROM device_bindings WHERE household_id = ? OR device_id = ? OR device_id = ?", hh.householdId, hh.parent.id, kid.id).length,
+    locations: rowsOf("SELECT id FROM locations WHERE household_id = ? OR device_id = ?", hh.householdId, kid.id).length,
+    device_status: rowsOf("SELECT device_id FROM device_status WHERE household_id = ? OR device_id = ?", hh.householdId, kid.id).length,
+    safe_zones: rowsOf("SELECT device_id FROM safe_zones WHERE household_id = ? OR device_id = ?", hh.householdId, kid.id).length,
+    events: rowsOf("SELECT id FROM events WHERE household_id = ?", hh.householdId).length,
+    commands: rowsOf("SELECT id FROM commands WHERE household_id = ?", hh.householdId).length,
+    photos: rowsOf("SELECT id FROM photos WHERE household_id = ?", hh.householdId).length,
+    pair_codes: rowsOf("SELECT code FROM pair_codes WHERE household_id = ?", hh.householdId).length,
+    nonces: rowsOf("SELECT nonce FROM nonces WHERE device_id = ? OR device_id = ?", hh.parent.id, kid.id).length,
+    rate_limits: rowsOf("SELECT device_id FROM rate_limits WHERE device_id = ? OR device_id = ?", hh.parent.id, kid.id).length,
+  };
+  const leftovers = Object.entries(left).filter(([, n]) => n !== 0);
+  check("deletion: every table is empty for that household", leftovers.length === 0, JSON.stringify(left));
+
+  const afterParent = await call(hh.parent, "GET", "/v1/children");
+  const afterKid = await call(kid, "GET", "/v1/command/next");
+  check("deletion: the parent device no longer authenticates", afterParent.status === 401 && afterParent.body.error === "unknown_device", JSON.stringify(afterParent.body));
+  check("deletion: the child device no longer authenticates", afterKid.status === 401 && afterKid.body.error === "unknown_device", JSON.stringify(afterKid.body));
+}
+
+// ---------------------------------------------------------------- 16. events cannot carry a wild timestamp
+{
+  const future = Date.now() + 365 * 24 * 60 * 60 * 1000;
+  r = await call(revChild, "POST", "/v1/event", { type: "status", battery: 5, ts: future });
+  const stored = rowsOf("SELECT ts FROM events WHERE device_id = ? ORDER BY ts DESC LIMIT 1", revChild.id)[0];
+  check("events: a timestamp a year ahead is clamped to now (+5 min at most)", r.status === 201 && stored && stored.ts > Date.now() - 5000 && stored.ts < Date.now() + 6 * 60 * 1000, JSON.stringify(stored));
+}
+
+// ---------------------------------------------------------------- 17. revoking a device
+{
+  r = await call(hh2.parent, "POST", "/v1/device/revoke", { device_id: child2.id });
+  check("revoke: the parent can revoke its own child", r.status === 200 && r.body.revoked === true, JSON.stringify(r.body));
+  const after = await call(child2, "GET", "/v1/command/next");
+  check("revoke: the revoked child is refused from then on", after.status === 403 && after.body.error === "device_revoked", JSON.stringify(after.body));
+  r = await call(hh2.parent, "POST", "/v1/device/revoke", { device_id: child2.id });
+  check("revoke: revoking twice is not an error", r.status === 200 && r.body.already === true, JSON.stringify(r.body));
+  r = await call(hh2.parent, "POST", "/v1/device/revoke", { device_id: revChild.id });
+  check("revoke: another household's child cannot be revoked", r.status === 403 && r.body.error === "not_your_device", JSON.stringify(r.body));
+  r = await call(revChild, "POST", "/v1/device/revoke", { device_id: revChild.id });
+  check("revoke: a child cannot revoke anything", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
+  r = await call(hh2.parent, "POST", "/v1/command", { device_id: child2.id, type: "photo_back" });
+  check("revoke: a revoked device cannot be given new commands", r.status === 409 && r.body.error === "device_revoked", JSON.stringify(r.body));
+}
+
+// ---------------------------------------------------------------- 18. the signature covers the query string
+{
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const pathOnly = `GET\n/v1/photo\n${await sha256Hex(new Uint8Array(0))}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, revParent.kp.privateKey, enc.encode(pathOnly)));
+  const res = await worker.fetch(new Request("https://relay.test/v1/photo?id=whatever", {
+    headers: { "x-amaan-device": revParent.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": sig },
+  }), env, {});
+  const body = await res.json();
+  check("signature: a path-only signature does not cover a query string", res.status === 401 && body.error === "bad_signature", JSON.stringify(body));
+}
+
+// ---------------------------------------------------------------- 19. nonces and rate-limit buckets stay bounded
+{
+  const oldSec = Math.floor(Date.now() / 1000) - 7200;
+  db.prepare("INSERT INTO nonces (device_id, nonce, ts) VALUES (?, ?, ?)").run(revChild.id, "old-nonce-1", oldSec);
+  db.prepare("INSERT INTO rate_limits (device_id, window_start, count) VALUES (?, ?, ?)").run(revChild.id, oldSec - (oldSec % 60), 5);
+  await call(revChild, "GET", "/v1/children");
+  const leftNonces = rowsOf("SELECT nonce FROM nonces WHERE device_id = ? AND nonce = ?", revChild.id, "old-nonce-1").length;
+  const leftBuckets = rowsOf("SELECT window_start FROM rate_limits WHERE device_id = ? AND window_start = ?", revChild.id, oldSec - (oldSec % 60)).length;
+  const recent = rowsOf("SELECT count(*) AS n FROM nonces WHERE device_id = ? AND ts >= ?", revChild.id, Math.floor(Date.now() / 1000) - 600)[0];
+  check("pruning: a stale nonce and an old rate-limit bucket are removed", leftNonces === 0 && leftBuckets === 0, `${leftNonces}/${leftBuckets}`);
+  check("pruning: the nonce of the request itself is kept", recent && recent.n >= 1, JSON.stringify(recent));
+}
+
+// ---------------------------------------------------------------- 20. signature encoding: raw r||s or DER
+{
+  // A real Android Keystore signs with SHA256withECDSA and Java hands back DER. DeviceKey.kt converts
+  // it to raw r||s; a client that forgets would send DER. Both must verify, or the child app can be
+  // locked out by an encoding detail nobody can see from the outside.
+  const rawToDer = (raw) => {
+    const trim = (bytes) => {
+      let i = 0;
+      while (i < bytes.length - 1 && bytes[i] === 0) i++;
+      let out = bytes.slice(i);
+      if (out[0] & 0x80) out = new Uint8Array([0, ...out]);
+      return out;
+    };
+    const r = trim(raw.slice(0, 32));
+    const s = trim(raw.slice(32));
+    const body = new Uint8Array([0x02, r.length, ...r, 0x02, s.length, ...s]);
+    return new Uint8Array([0x30, body.length, ...body]);
+  };
+
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const message = `GET\n/v1/children\n${await sha256Hex(new Uint8Array(0))}\n${ts}\n${nonce}`;
+  const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, revParent.kp.privateKey, enc.encode(message)));
+  const derSig = b64u(rawToDer(raw));
+  const res = await worker.fetch(new Request("https://relay.test/v1/children", {
+    headers: { "x-amaan-device": revParent.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": derSig },
+  }), env, {});
+  check("signature: a DER-encoded signature is accepted too", res.status === 200, String(res.status));
+
+  const ts2 = Math.floor(Date.now() / 1000);
+  const nonce2 = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const junk = b64u(new Uint8Array([0x30, 0x40, 0x02, 0x20, ...new Uint8Array(62)]));
+  const res2 = await worker.fetch(new Request("https://relay.test/v1/children", {
+    headers: { "x-amaan-device": revParent.id, "x-amaan-ts": String(ts2), "x-amaan-nonce": nonce2, "x-amaan-sig": junk },
+  }), env, {});
+  check("signature: bytes that only look like DER are refused", res2.status === 401, String(res2.status));
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
