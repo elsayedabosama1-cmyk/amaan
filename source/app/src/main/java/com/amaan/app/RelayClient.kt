@@ -97,17 +97,23 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         return ok
     }
 
-    fun postPhoto(bytes: ByteArray, kind: String): Boolean {
+    /**
+     * Uploads one JPEG and returns the status the relay answered with, or -1 when there was no
+     * reply at all. Both 200 and 201 mean the relay took the photo: the exact code is the relay's
+     * choice, and treating 200 as a failure only caused a pointless second upload.
+     */
+    fun postPhoto(bytes: ByteArray, kind: String): Int {
         val response = execute("PUT", "/v1/photo", bytes.toRequestBody("image/jpeg".toMediaType()), mapOf("x-amaan-kind" to kind))
         if (response == null) {
             settings.lastError = "مفيش رد من السيرفر أثناء رفع الصورة"
-            return false
+            return -1
         }
-        val ok = response.code == 201
-        settings.lastError = if (ok) "" else "رفع الصورة: HTTP ${response.code}: " + response.peekBody(400).string()
+        val code = response.code
+        val ok = code == 200 || code == 201
+        settings.lastError = if (ok) "" else "رفع الصورة: HTTP $code: " + response.peekBody(400).string()
         if (ok) settings.lastSendAt = System.currentTimeMillis()
         response.close()
-        return ok
+        return code
     }
 
     fun household(): JSONObject? {
