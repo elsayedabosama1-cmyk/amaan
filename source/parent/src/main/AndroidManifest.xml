@@ -3,7 +3,9 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:label="أمان - الوالد"
         android:supportsRtl="true"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:icon="@drawable/ic_amaan">
         <activity
             android:name=".ParentActivity"
             android:exported="true"
