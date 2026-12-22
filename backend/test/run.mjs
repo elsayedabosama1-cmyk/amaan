@@ -851,5 +851,64 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   );
 }
 
+// ---------------------------------------------------------------- 25. compat with the old parent app
+// The parent app was built against the previous relay and cannot be rebuilt. These checks pin the
+// exact shapes it reads: 201 from pair/start, {revoked:<id>} from revoke, the old command body with
+// no device id, and household.devices[].
+{
+  const ch = await household();
+  const parent = ch.parent;
+  const start = await call(parent, "POST", "/v1/pair/start", {});
+  check(
+    "compat: pair/start answers 201 with code, expires_at in seconds and ttl_seconds",
+    start.status === 201 &&
+      /^[A-Z0-9]{8}$/.test(start.body.code || "") &&
+      typeof start.body.expires_at === "number" &&
+      start.body.expires_at > 1e9 && start.body.expires_at < 1e10 &&
+      start.body.ttl_seconds === 600,
+    JSON.stringify(start.body),
+  );
+  const startCode = start.body.code;
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل", pubkey: kid.pubkey });
+  const claimed = await call(kid, "POST", "/v1/pair/claim", { code: startCode });
+  check("compat: a child claims the code from pair/start", claimed.status === 200 && claimed.body.household_id === ch.householdId, JSON.stringify(claimed.body));
+
+  const oldCmd = await call(parent, "POST", "/v1/command", { type: "photo_back", payload: {} });
+  check(
+    "compat: command with the old body (no device_id) answers 201 {id, status:queued, type, payload, expires_at, pushed}",
+    oldCmd.status === 201 && oldCmd.body.id && oldCmd.body.status === "queued" &&
+      oldCmd.body.type === "photo_back" && typeof oldCmd.body.expires_at === "number" && oldCmd.body.pushed === false,
+    JSON.stringify(oldCmd.body),
+  );
+  const badType = await call(parent, "POST", "/v1/command", { type: "nonsense" });
+  check("compat: an unknown command type answers 400 bad_type", badType.status === 400 && badType.body.error === "bad_type", JSON.stringify(badType.body));
+
+  const hh = await call(parent, "GET", "/v1/household");
+  const devs = (hh.body && hh.body.devices) || [];
+  check(
+    "compat: household carries both children[] and the old devices[]",
+    hh.status === 200 && Array.isArray(hh.body.children) && Array.isArray(hh.body.devices) &&
+      devs.length === 2 && devs.every((d) => typeof d.id === "string" && typeof d.revoked === "boolean" && "last_seen" in d),
+    JSON.stringify(hh.body).slice(0, 160),
+  );
+
+  const legacyPhoto = await call(parent, "GET", "/v1/photo/abc123");
+  check(
+    "compat: the old /v1/photo/<id> path still answers 410 photos_are_live_only",
+    legacyPhoto.status === 410 && legacyPhoto.body.error === "photos_are_live_only",
+    JSON.stringify(legacyPhoto.body),
+  );
+
+  const revoked = await call(parent, "POST", "/v1/revoke", { device_id: kid.id });
+  check("compat: revoke answers 200 {revoked:<id>}", revoked.status === 200 && revoked.body.revoked === kid.id, JSON.stringify(revoked.body));
+  const afterRevoke = await call(kid, "GET", "/v1/command/next");
+  check("compat: the revoked child is refused afterwards", afterRevoke.status === 403, String(afterRevoke.status));
+  const foreign = await device();
+  await call(foreign, "POST", "/v1/register", { role: "parent", name: "بيت تاني", pubkey: foreign.pubkey });
+  const cross = await call(foreign, "POST", "/v1/revoke", { device_id: parent.id });
+  check("compat: revoking another household's device answers 403 not_same_household", cross.status === 403 && cross.body.error === "not_same_household", JSON.stringify(cross.body));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
