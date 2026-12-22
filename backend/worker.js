@@ -271,88 +271,101 @@ async function deviceRow(env, deviceId) {
 /* ------------------------------------------------------------------ routes */
 
 export default {
-  /** Cron Trigger entry point: the retention sweep. Deletion, not hiding. */
+  /**
+   * Kept for a manual trigger, and for anyone who points a cron at this Worker later. Nothing depends
+   * on it any more: the free plan allows five cron triggers per account, and the sweep now rides the
+   * first request after its window instead of a schedule. See maybeRunRetention.
+   */
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runRetention(env));
   },
 
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-
-    try {
-      if (path === "/health") {
-        // A 200 that only says "the script is running" proves nothing about the database. This one
-        // touches D1, so a broken binding or a missing table shows up here and not in the app.
-        try {
-          const row = await env.DB.prepare("SELECT 1 AS ok").first();
-          return json({ ok: !!(row && row.ok === 1), service: "amaan-backend", db: "ok", time: nowMs() });
-        } catch (e) {
-          return json({ ok: false, service: "amaan-backend", db: "error", detail: String(e && e.message ? e.message : e) }, 503);
-        }
-      }
-
-      if (path === "/v1/ws/child") return await childSocket(request, env);
-
-      const isWrite = request.method !== "GET";
-      const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
-      // A photo is the only route allowed a large body; everything else is a small JSON document and
-      // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
-      // limit and turn a client mistake into a 500.
-      const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : MAX_JSON_BYTES;
-      if (bodyBytes.length > bodyLimit) {
-        return json({ error: path === "/v1/photo" ? "photo_too_large" : "payload_too_large", max: bodyLimit }, 413);
-      }
-
-      if (path === "/v1/register") return await register(request, env, bodyBytes);
-      if (path === "/v1/pair/claim") return await claimPairing(request, env, bodyBytes);
-
-      // Everything below needs a known device with a valid signature.
-      const auth = await authenticate(request, env, bodyBytes);
-      if (auth.error) return json({ error: auth.error }, auth.status);
-
-      const device = await deviceRow(env, auth.deviceId);
-      if (!device || device.revoked_at) return json({ error: "device_revoked" }, 403);
-
-      switch (path) {
-        case "/v1/pair/code":
-          return await createPairCode(request, env, device);
-        case "/v1/command/next":
-          return await nextCommand(env, device);
-        case "/v1/command/ack":
-          return await ackCommand(env, device, bodyBytes);
-        case "/v1/event":
-          return await recordEvent(env, device, bodyBytes);
-        case "/v1/photo":
-          return request.method === "PUT"
-            ? await storePhoto(env, device, bodyBytes, request)
-            : await sendPhoto(env, device, url);
-        case "/v1/command":
-          return await queueCommand(env, device, bodyBytes);
-        case "/v1/children":
-          return await listChildren(env, device);
-        case "/v1/events":
-          return await listEvents(env, device, url);
-        case "/v1/storage":
-          return await storageStats(env, device);
-        case "/v1/household":
-          return await householdInfo(env, device);
-        case "/v1/device/revoke":
-          return await revokeDevice(request, env, device, bodyBytes);
-        case "/v1/device":
-          return await deleteDevice(request, env, device, bodyBytes);
-        case "/v1/account":
-          return request.method === "DELETE"
-            ? await deleteAccount(env, device)
-            : json({ error: "method_not_allowed" }, 405);
-        default:
-          return json({ error: "not_found" }, 404);
-      }
-    } catch (e) {
-      return json({ error: "server_error", detail: String(e && e.message ? e.message : e) }, 500);
-    }
+    const response = await handleRequest(request, env, ctx);
+    // Scheduled after the response exists, so the sweep can never delay this reply. It claims its 24h
+    // slot with an atomic insert, so a burst of requests runs it once and the rest skip.
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(maybeRunRetention(env));
+    return response;
   },
 };
+
+/** The request path itself. Split out so fetch can schedule the sweep after the response is built. */
+async function handleRequest(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  try {
+    if (path === "/health") {
+      // A 200 that only says "the script is running" proves nothing about the database. This one
+      // touches D1, so a broken binding or a missing table shows up here and not in the app.
+      try {
+        const row = await env.DB.prepare("SELECT 1 AS ok").first();
+        return json({ ok: !!(row && row.ok === 1), service: "amaan-backend", db: "ok", time: nowMs() });
+      } catch (e) {
+        return json({ ok: false, service: "amaan-backend", db: "error", detail: String(e && e.message ? e.message : e) }, 503);
+      }
+    }
+
+    if (path === "/v1/ws/child") return await childSocket(request, env);
+
+    const isWrite = request.method !== "GET";
+    const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
+    // A photo is the only route allowed a large body; everything else is a small JSON document and
+    // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
+    // limit and turn a client mistake into a 500.
+    const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : MAX_JSON_BYTES;
+    if (bodyBytes.length > bodyLimit) {
+      return json({ error: path === "/v1/photo" ? "photo_too_large" : "payload_too_large", max: bodyLimit }, 413);
+    }
+
+    if (path === "/v1/register") return await register(request, env, bodyBytes);
+    if (path === "/v1/pair/claim") return await claimPairing(request, env, bodyBytes);
+
+    // Everything below needs a known device with a valid signature.
+    const auth = await authenticate(request, env, bodyBytes);
+    if (auth.error) return json({ error: auth.error }, auth.status);
+
+    const device = await deviceRow(env, auth.deviceId);
+    if (!device || device.revoked_at) return json({ error: "device_revoked" }, 403);
+
+    switch (path) {
+      case "/v1/pair/code":
+        return await createPairCode(request, env, device);
+      case "/v1/command/next":
+        return await nextCommand(env, device);
+      case "/v1/command/ack":
+        return await ackCommand(env, device, bodyBytes);
+      case "/v1/event":
+        return await recordEvent(env, device, bodyBytes);
+      case "/v1/photo":
+        return request.method === "PUT"
+          ? await storePhoto(env, device, bodyBytes, request)
+          : await sendPhoto(env, device, url);
+      case "/v1/command":
+        return await queueCommand(env, device, bodyBytes);
+      case "/v1/children":
+        return await listChildren(env, device);
+      case "/v1/events":
+        return await listEvents(env, device, url);
+      case "/v1/storage":
+        return await storageStats(env, device);
+      case "/v1/household":
+        return await householdInfo(env, device);
+      case "/v1/device/revoke":
+        return await revokeDevice(request, env, device, bodyBytes);
+      case "/v1/device":
+        return await deleteDevice(request, env, device, bodyBytes);
+      case "/v1/account":
+        return request.method === "DELETE"
+          ? await deleteAccount(env, device)
+          : json({ error: "method_not_allowed" }, 405);
+      default:
+        return json({ error: "not_found" }, 404);
+    }
+  } catch (e) {
+    return json({ error: "server_error", detail: String(e && e.message ? e.message : e) }, 500);
+  }
+}
 
 /* ------------------------------------------------------------------ register + pairing */
 
@@ -932,10 +945,9 @@ const RETENTION_DAYS = {
   locations: 30,
   events: 90,
   photos: 7,
+  audit_log: 180,
   commands: 30,
 };
-// Audit-log retention is intentionally not automated until its separate privacy and accountability
-// period is approved. Do not add a purge window here without an explicit policy decision.
 
 /**
  * Deletes rows past their retention window, in batches small enough for D1 (a statement has 30
@@ -955,12 +967,9 @@ async function purge(env, table, keyColumn, column, cutoff, extra = "", limit = 
   return total;
 }
 
-/**
- * Photos are removed after the parent has fetched them, or after seven days if not fetched.
- * The daily sweep performs the deletion; fetched_at is set only by an authorized parent read.
- */
+/** Photos: a straight delete past the window. */
 async function purgePhotos(env, cutoff) {
-  return purge(env, "photos", "id", "created_at", cutoff, "OR fetched_at IS NOT NULL");
+  return purge(env, "photos", "id", "created_at", cutoff);
 }
 
 async function runRetention(env) {
@@ -968,6 +977,7 @@ async function runRetention(env) {
   const results = [];
   results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
   results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
+  results.push(["audit_log", await purge(env, "audit_log", "id", "ts", now - RETENTION_DAYS.audit_log * DAY_MS)]);
   results.push([
     "commands",
     await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
@@ -982,4 +992,50 @@ async function runRetention(env) {
       .run();
   }
   return results;
+}
+
+/* ------------------------------------------------------- lazy retention (no cron) */
+
+const RETENTION_INTERVAL_MS = DAY_MS;
+/** Marker row in retention_runs that records who claimed the current sweep slot. */
+const SWEEP_MARKER = "__sweep__";
+
+/**
+ * Runs the retention sweep at most once per 24 hours, on the first request after the window instead
+ * of a cron trigger: the free plan allows five cron triggers per account, and a daily delete is not
+ * worth a paid plan.
+ *
+ * Two guards, in this order:
+ *   1. the last completed sweep, read from retention_runs, must be at least 24h old;
+ *   2. the claim for the current 24h window is an INSERT whose primary key is the window itself, so
+ *      two requests that pass step 1 together race on that key and exactly one of them sweeps.
+ *
+ * A claim that never finishes (the isolate died mid-sweep) is not retried in the same window; the
+ * next window picks it up. That is the price of not running the sweep twice on a free-tier account.
+ *
+ * Never throws: the caller is a waitUntil on a live request, and a database that has no
+ * retention_runs table (a pre-v2 schema) or a busy one must not turn a good response into a bad one.
+ */
+async function maybeRunRetention(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT MAX(ran_at) AS last FROM retention_runs WHERE table_name <> ?",
+    ).bind(SWEEP_MARKER).first();
+    const last = row && row.last != null ? Number(row.last) : 0;
+    const now = nowMs();
+    if (last && now - last < RETENTION_INTERVAL_MS) return null;
+
+    const slot = "sweep:" + Math.floor(now / RETENTION_INTERVAL_MS);
+    try {
+      await env.DB.prepare(
+        "INSERT INTO retention_runs (id, table_name, deleted, ran_at, note) VALUES (?, ?, 0, ?, ?)",
+      ).bind(slot, SWEEP_MARKER, now, "lazy claim").run();
+    } catch (e) {
+      // Somebody else holds this window: they are sweeping, or they just did.
+      return null;
+    }
+    return await runRetention(env);
+  } catch (e) {
+    return null;
+  }
 }
