@@ -12,6 +12,7 @@ const TS_WINDOW_SECONDS = 120;
 const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I: read out loud without mistakes
 const MAX_PHOTO_BYTES = 400 * 1024;
+const MAX_JSON_BYTES = 32 * 1024;
 const RATE_LIMIT_PER_MINUTE = 120;
 
 /* ------------------------------------------------------------------ small helpers */
@@ -41,6 +42,15 @@ function bytesToB64(bytes) {
     bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
   }
   return btoa(bin);
+}
+
+// Plain (standard) base64, which is what bytesToB64 writes. Kept separate from b64uToBytes so a
+// stored photo is decoded by the same alphabet it was written with.
+function b64ToBytes(s) {
+  const bin = atob(String(s));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 async function sha256Hex(bytes) {
@@ -92,50 +102,107 @@ async function authenticate(request, env, bodyBytes, { allowUnregistered = false
 
   const url = new URL(request.url);
   const bodyHash = await sha256Hex(bodyBytes);
-  const jwk = JSON.parse(keyRow.pubkey);
-  // The protocol signs the path only, with no query string. A caller that signs the path plus its
-  // query is accepted too, because both strings are bound to the same request; nothing else is.
-  const candidates = [
-    `${request.method}\n${url.pathname}\n${bodyHash}\n${ts}\n${nonce}`,
-    `${request.method}\n${url.pathname}${url.search}\n${bodyHash}\n${ts}\n${nonce}`,
-  ];
-  let ok = false;
-  for (const message of candidates) {
-    if (await verifyWithJwk(jwk, sig, message)) { ok = true; break; }
+  let jwk;
+  try {
+    jwk = JSON.parse(keyRow.pubkey);
+  } catch (e) {
+    // A stored key that is not JSON can never verify anything: say so instead of a 500.
+    return { error: "bad_stored_key", status: 500 };
   }
-  if (!ok) return { error: "bad_signature", status: 401 };
+  // One signed string and one only: METHOD \n path?query \n sha256(body) \n ts \n nonce, exactly the
+  // string the client built (RelayClient.kt `signedHeaders`). The child app never sends a query
+  // string, so for it this is the path alone, unchanged. Accepting a path-only signature on a request
+  // that carries a query would let anyone who saw one signed request change its parameters, so that
+  // variant is gone.
+  const message = `${request.method}\n${url.pathname}${url.search}\n${bodyHash}\n${ts}\n${nonce}`;
+  if (!(await verifyWithJwk(jwk, sig, message))) return { error: "bad_signature", status: 401 };
 
-  // Replay protection: one nonce, once. The primary key does the work.
+  // Replay protection: one nonce, once. The primary key does the work, so two simultaneous copies of
+  // the same request cannot both get through: the loser hits the constraint.
   try {
     await env.DB.prepare("INSERT INTO nonces (device_id, nonce, ts) VALUES (?, ?, ?)").bind(deviceId, nonce, ts).run();
   } catch (e) {
-    return { error: "replayed_nonce", status: 409 };
+    const seen = await env.DB.prepare("SELECT 1 AS seen FROM nonces WHERE device_id = ? AND nonce = ?")
+      .bind(deviceId, nonce)
+      .first();
+    if (seen) return { error: "replayed_nonce", status: 409 };
+    throw e; // a real database error must not be reported as a replay
   }
 
   const limited = await rateLimited(env, deviceId, nowSec);
   if (limited) return { error: "rate_limited", status: 429 };
+  await pruneOld(env, deviceId, nowSec);
 
   return { deviceId, ts, nonce };
 }
 
 async function verifyWithJwk(jwk, sigB64u, message) {
+  let key;
   try {
-    const key = await crypto.subtle.importKey(
+    key = await crypto.subtle.importKey(
       "jwk",
       { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, ext: true },
       { name: "ECDSA", namedCurve: "P-256" },
       false,
       ["verify"],
     );
-    return await crypto.subtle.verify(
-      { name: "ECDSA", hash: "SHA-256" },
-      key,
-      b64uToBytes(sigB64u),
-      enc.encode(message),
-    );
   } catch (e) {
     return false;
   }
+  const raw = b64uToBytes(sigB64u);
+  const data = enc.encode(message);
+  try {
+    if (await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, raw, data)) return true;
+    // The child app converts Java's DER signature to raw r||s before sending (DeviceKey.kt). A client
+    // that skips that step sends DER, which WebCrypto rejects. Accepting both costs nothing: the
+    // signature still has to verify against the stored key either way, and a mismatch in encoding can
+    // never be mistaken for a valid signature.
+    const converted = derToRaw(raw);
+    if (converted && (await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, converted, data))) return true;
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** DER SEQUENCE { INTEGER r, INTEGER s } -> 64-byte r||s. Returns null when the bytes are not DER. */
+function derToRaw(der) {
+  let i = 0;
+  if (der.length < 8 || der[i++] !== 0x30) return null;
+  if (der[i] & 0x80) i += 1 + (der[i] & 0x7f);
+  else i += 1;
+  const out = new Uint8Array(64);
+  for (let slot = 0; slot < 2; slot++) {
+    if (der[i++] !== 0x02) return null;
+    let len = der[i++];
+    if (len & 0x80) {
+      const n = len & 0x7f;
+      if (n > 3) return null;
+      len = 0;
+      for (let k = 0; k < n; k++) len = (len << 8) | der[i++];
+    }
+    let start = i;
+    const end = i + len;
+    if (end > der.length) return null;
+    while (start < end - 1 && der[start] === 0) start++;
+    const size = end - start;
+    if (size > 32) return null;
+    out.set(der.subarray(start, end), slot * 32 + (32 - size));
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * Keeps nonces and rate-limit buckets bounded. A nonce is only meaningful inside the timestamp
+ * window and a bucket older than an hour can never be read again, so both are pruned on the way
+ * through. One batch = one query against D1's per-invocation limit.
+ */
+async function pruneOld(env, deviceId, nowSec) {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM nonces WHERE device_id = ? AND ts < ?").bind(deviceId, nowSec - 600),
+    env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ? AND window_start < ?").bind(deviceId, nowSec - 3600),
+  ]);
 }
 
 async function rateLimited(env, deviceId, nowSec) {
@@ -166,10 +233,17 @@ export default {
     try {
       if (path === "/health") return json({ ok: true, service: "amaan-backend", time: nowMs() });
 
-      if (path === "/v1/ws/child") return childSocket(request);
+      if (path === "/v1/ws/child") return await childSocket(request, env);
 
       const isWrite = request.method !== "GET";
       const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
+      // A photo is the only route allowed a large body; everything else is a small JSON document and
+      // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
+      // limit and turn a client mistake into a 500.
+      const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : MAX_JSON_BYTES;
+      if (bodyBytes.length > bodyLimit) {
+        return json({ error: path === "/v1/photo" ? "photo_too_large" : "payload_too_large", max: bodyLimit }, 413);
+      }
 
       if (path === "/v1/register") return await register(request, env, bodyBytes);
       if (path === "/v1/pair/claim") return await claimPairing(request, env, bodyBytes);
@@ -188,20 +262,22 @@ export default {
           return await nextCommand(env, device);
         case "/v1/command/ack":
           return await ackCommand(env, device, bodyBytes);
-        case "/v1/command":
-          return await queueCommand(env, device, bodyBytes);
         case "/v1/event":
           return await recordEvent(env, device, bodyBytes);
         case "/v1/photo":
           return request.method === "PUT"
             ? await storePhoto(env, device, bodyBytes, request)
             : await sendPhoto(env, device, url);
+        case "/v1/command":
+          return await queueCommand(env, device, bodyBytes);
         case "/v1/children":
           return await listChildren(env, device);
         case "/v1/events":
           return await listEvents(env, device, url);
         case "/v1/household":
           return await householdInfo(env, device);
+        case "/v1/device/revoke":
+          return await revokeDevice(request, env, device, bodyBytes);
         case "/v1/account":
           return request.method === "DELETE"
             ? await deleteAccount(env, device)
@@ -225,6 +301,19 @@ async function register(request, env, bodyBytes) {
   if (!role) return json({ error: "bad_role" }, 400);
   const pubkey = body.pubkey;
   if (!pubkey || !pubkey.x || !pubkey.y) return json({ error: "bad_pubkey" }, 400);
+  // Only a key that can actually verify signatures is worth storing: a typo here would lock the
+  // device out of every later request with no way to tell why.
+  try {
+    await crypto.subtle.importKey(
+      "jwk",
+      { kty: "EC", crv: "P-256", x: pubkey.x, y: pubkey.y, ext: true },
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+  } catch (e) {
+    return json({ error: "bad_pubkey" }, 400);
+  }
 
   const deviceId = request.headers.get("x-amaan-device") || "";
   const ts = Number(request.headers.get("x-amaan-ts") || "0");
@@ -291,10 +380,11 @@ async function claimPairing(request, env, bodyBytes) {
   if (!device) return json({ error: "unknown_device" }, 401);
   if (device.role !== "child") return json({ error: "child_only" }, 403);
 
-  const row = await env.DB.prepare("SELECT * FROM pair_codes WHERE code = ?").bind(code).first();
+  const row = await env.DB.prepare("SELECT household_id, used_at, expires_at FROM pair_codes WHERE code = ?").bind(code).first();
   if (!row) return json({ error: "bad_code" }, 404);
   if (row.used_at) return json({ error: "code_used" }, 409);
   if (row.expires_at < nowMs()) return json({ error: "code_expired" }, 410);
+  if (device.household_id) return json({ error: "already_paired" }, 409);
 
   const other = await env.DB.prepare(
     "SELECT id FROM devices WHERE household_id = ? AND role = 'child' AND id <> ?",
@@ -302,8 +392,22 @@ async function claimPairing(request, env, bodyBytes) {
   if (other) return json({ error: "household_full" }, 409);
 
   const now = nowMs();
-  await env.DB.prepare("UPDATE pair_codes SET used_at = ? WHERE code = ?").bind(now, code).run();
-  await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ?").bind(row.household_id, device.id).run();
+  // One statement does the claim, so two simultaneous claims of the same code cannot both win: the
+  // second update matches no row because used_at is no longer NULL. Read-then-write would let both
+  // callers pass the check above before either wrote.
+  const claimed = await env.DB.prepare(
+    "UPDATE pair_codes SET used_at = ? WHERE code = ? AND used_at IS NULL AND expires_at >= ?",
+  ).bind(now, code, now).run();
+  if (!claimed.meta || claimed.meta.changes !== 1) {
+    const after = await env.DB.prepare("SELECT used_at, expires_at FROM pair_codes WHERE code = ?").bind(code).first();
+    if (!after) return json({ error: "bad_code" }, 404);
+    if (after.used_at) return json({ error: "code_used" }, 409);
+    return json({ error: "code_expired" }, 410);
+  }
+
+  await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ? AND household_id IS NULL")
+    .bind(row.household_id, device.id)
+    .run();
   await env.DB.prepare("INSERT INTO device_bindings (id, household_id, device_id, bound_at) VALUES (?, ?, ?, ?)")
     .bind(newId("bind"), row.household_id, device.id, now)
     .run();
@@ -344,6 +448,29 @@ async function ackCommand(env, device, bodyBytes) {
   return json({ ok: true, changed: result.meta ? result.meta.changes : 0 }, 200);
 }
 
+/**
+ * Takes one child device out of service without deleting its history. The device keeps its key, so
+ * its later requests are refused with device_revoked rather than looking like a stranger.
+ */
+async function revokeDevice(request, env, device, bodyBytes) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  const body = parseJson(bodyBytes);
+  const targetId = body && body.device_id ? String(body.device_id) : "";
+  if (!targetId) return json({ error: "bad_request" }, 400);
+  const target = await deviceRow(env, targetId);
+  if (!target) return json({ error: "unknown_device" }, 404);
+  if (!device.household_id || target.household_id !== device.household_id) {
+    return json({ error: "not_your_device" }, 403);
+  }
+  if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
+  if (target.revoked_at) return json({ ok: true, revoked: true, already: true }, 200);
+  await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+    .bind(nowMs(), target.id)
+    .run();
+  return json({ ok: true, revoked: true }, 200);
+}
+
 async function queueCommand(env, device, bodyBytes) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
   const body = parseJson(bodyBytes);
@@ -356,6 +483,8 @@ async function queueCommand(env, device, bodyBytes) {
     return json({ error: "not_your_device" }, 403);
   }
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
+  const revoked = await env.DB.prepare("SELECT revoked_at FROM devices WHERE id = ?").bind(target.id).first();
+  if (revoked && revoked.revoked_at) return json({ error: "device_revoked" }, 409);
   const id = newId("cmd");
   await env.DB.prepare(
     "INSERT INTO commands (id, household_id, device_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -366,11 +495,19 @@ async function queueCommand(env, device, bodyBytes) {
 /* ------------------------------------------------------------------ events + photos */
 
 async function recordEvent(env, device, bodyBytes) {
+  if (device.role !== "child") return json({ error: "child_only" }, 403);
   const body = parseJson(bodyBytes);
   if (!body || !body.type) return json({ error: "bad_request" }, 400);
   if (!device.household_id) return json({ error: "not_paired" }, 409);
   const now = nowMs();
-  const ts = Number(body.ts) || now;
+  // A device clock can be wrong, or a caller can send any number it likes. Keep the stored time in a
+  // range that cannot poison `since` reads or the retention sweep, instead of trusting it blindly.
+  const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const MAX_FUTURE_MS = 5 * 60 * 1000;
+  let ts = Number(body.ts);
+  if (!Number.isFinite(ts)) ts = now;
+  if (ts > now + MAX_FUTURE_MS) ts = now + MAX_FUTURE_MS;
+  if (ts < now - MAX_AGE_MS) ts = now - MAX_AGE_MS;
   const type = String(body.type).slice(0, 30);
   await env.DB.prepare(
     "INSERT INTO events (id, household_id, device_id, type, kind, message, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -404,7 +541,7 @@ async function storePhoto(env, device, bodyBytes, request) {
   if (!device.household_id) return json({ error: "not_paired" }, 409);
   if (!bodyBytes || bodyBytes.length === 0) return json({ error: "empty_photo" }, 400);
   if (bodyBytes.length > MAX_PHOTO_BYTES) return json({ error: "photo_too_large", max: MAX_PHOTO_BYTES }, 413);
-  const kind = (request.headers.get("x-amaan-kind") || "back").slice(0, 20);
+  const kind = (request.headers.get("x-amaan-kind") || "back").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 20) || "back";
   const id = newId("ph");
   await env.DB.prepare(
     "INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -421,7 +558,7 @@ async function sendPhoto(env, device, url) {
   if (!row) return json({ error: "not_found" }, 404);
   if (row.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
   await env.DB.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").bind(nowMs(), id).run();
-  const bytes = b64uToBytes(row.bytes_b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+  const bytes = b64ToBytes(row.bytes_b64);
   return new Response(bytes, {
     status: 200,
     headers: { "content-type": "image/jpeg", "x-amaan-kind": row.kind || "back", "x-amaan-ts": String(row.created_at) },
@@ -468,6 +605,7 @@ async function listEvents(env, device, url) {
 }
 
 async function householdInfo(env, device) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
   if (!device.household_id) return json({ household_id: null }, 200);
   const kids = await env.DB.prepare(
     "SELECT id, name FROM devices WHERE household_id = ? AND role = 'child'",
@@ -485,21 +623,34 @@ async function deleteAccount(env, device) {
   if (!householdId) return json({ error: "no_household" }, 409);
   const devices = await env.DB.prepare("SELECT id FROM devices WHERE household_id = ?").bind(householdId).all();
   const ids = (devices.results || []).map((d) => d.id);
+
+  // One batch, not a loop of awaits. D1 runs a batch as a single transaction, so a half-deleted
+  // household cannot be left behind, and it counts as one query against the per-invocation limit
+  // (50 on the free plan) instead of one per device per table.
+  const stmts = [];
+  // Revoke first, through the same rule the revoke route uses: anything holding a live socket for
+  // this household sees a revoked device before its rows disappear.
+  stmts.push(env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE household_id = ? AND revoked_at IS NULL")
+    .bind(nowMs(), householdId));
+  const perDevice = [
+    "DELETE FROM device_keys WHERE device_id = ?",
+    "DELETE FROM device_status WHERE device_id = ?",
+    "DELETE FROM locations WHERE device_id = ?",
+    "DELETE FROM safe_zones WHERE device_id = ?",
+    "DELETE FROM commands WHERE device_id = ?",
+    "DELETE FROM photos WHERE device_id = ?",
+    "DELETE FROM nonces WHERE device_id = ?",
+    "DELETE FROM rate_limits WHERE device_id = ?",
+  ];
   for (const id of ids) {
-    await env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM device_status WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM locations WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM safe_zones WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(id).run();
-    await env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(id).run();
+    for (const sql of perDevice) stmts.push(env.DB.prepare(sql).bind(id));
   }
-  await env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId).run();
-  await env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId).run();
-  await env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId).run();
-  await env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId).run();
-  await env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId).run();
+  stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
+  stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
+  stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
+  stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
+  stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
+  await env.DB.batch(stmts);
   return json({ deleted: true, devices: ids.length }, 200);
 }
 
@@ -510,9 +661,20 @@ async function deleteAccount(env, device) {
  * Without a Durable Object a Worker cannot push from another request, so this socket answers pings
  * and otherwise stays quiet. Commands still arrive, on the next poll (12 seconds).
  */
-function childSocket(request) {
+async function childSocket(request, env) {
   const upgrade = request.headers.get("Upgrade") || "";
   if (upgrade.toLowerCase() !== "websocket") return json({ error: "expected_websocket" }, 426);
+
+  // The child signs the handshake exactly like any other request (GET, path, empty-body hash, ts,
+  // nonce), so a socket that does not carry a valid signature is refused here rather than accepted
+  // and left silent. Nothing is delivered over the socket, but an unauthenticated connection still
+  // holds resources and looks to a user like the channel is live.
+  const auth = await authenticate(request, env, new Uint8Array(0));
+  if (auth.error) return json({ error: auth.error }, auth.status);
+  const device = await deviceRow(env, auth.deviceId);
+  if (!device || device.revoked_at) return json({ error: "device_revoked" }, 403);
+  if (device.role !== "child") return json({ error: "child_only" }, 403);
+
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
