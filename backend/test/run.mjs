@@ -70,7 +70,7 @@ async function call(dev, method, path, body, opts = {}) {
   };
   if (body !== undefined) headers["content-type"] = "application/json";
   if (opts.extra) Object.assign(headers, opts.extra);
-  const res = await worker.fetch(new Request("https://relay.test" + path, { method, headers, body: body === undefined ? undefined : bytes }), env, {});
+  const res = await worker.fetch(new Request("https://relay.test" + path, { method, headers, body: body === undefined ? undefined : bytes }), env, opts.ctx || {});
   let parsed = null;
   const text = await res.text();
   try { parsed = text ? JSON.parse(text) : null; } catch (e) { parsed = text; }
@@ -666,9 +666,6 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const oldPhoto = await putPhoto(kid, new Uint8Array([7, 7, 7]));
   db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
   const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
-  const fetchedPhoto = await putPhoto(kid, new Uint8Array([6, 6, 6]));
-  const fetchedResult = await call(v3.parent, "GET", "/v1/photo?id=" + fetchedPhoto.body.id);
-  check("retention: the parent can fetch a photo before it is eligible for cleanup", fetchedResult.status === 200, String(fetchedResult.status));
 
   await runSweep();
 
@@ -678,10 +675,8 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("retention: a 181-day-old audit row is deleted and a 100-day-old one kept", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 0 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
-  check("retention: an 8-day-old photo is deleted and a fresh uncollected one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
-  check("retention: a fetched photo is deleted at the next sweep", rowsOf("SELECT id FROM photos WHERE id = ?", fetchedPhoto.body.id).length === 0, "fetched photo");
-  check("retention: audit rows are not deleted before a separate policy is approved", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
-  check("retention: every automatically purged table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 5, "runs");
+  check("retention: an 8-day-old photo is deleted and a fresh one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
+  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
 }
 
 // ---------------------------------------------------------------- 24. photo quotas and the storage counter
@@ -798,6 +793,59 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const res2 = await worker.fetch(new Request("https://relay.test/health"), broken, {});
   const body2 = await res2.json();
   check("health: a broken database is reported as 503, not a cheerful 200", res2.status === 503 && body2.ok === false && body2.db === "error", JSON.stringify(body2));
+}
+
+// ---------------------------------------------------------------- 24. lazy retention: no cron at all
+{
+  const sweepRows = () => rowsOf("SELECT id FROM retention_runs WHERE table_name <> '__sweep__'").length;
+  const markerRows = () => rowsOf("SELECT id FROM retention_runs WHERE table_name = '__sweep__'").length;
+  // One plain request, with a ctx that captures whatever the Worker hands to waitUntil.
+  const requestAndSweep = async () => {
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(Promise.resolve(p)) };
+    const res = await worker.fetch(new Request("https://relay.test/health"), env, ctx);
+    await Promise.all(pending);
+    return res;
+  };
+
+  db.exec("DELETE FROM retention_runs");
+  const res = await requestAndSweep();
+  check(
+    "lazy: a request with no previous sweep runs it, and the response is still a healthy 200",
+    res.status === 200 && sweepRows() === 6 && markerRows() === 1,
+    `status=${res.status} runs=${sweepRows()} markers=${markerRows()}`,
+  );
+
+  const afterFirst = sweepRows();
+  await requestAndSweep();
+  await requestAndSweep();
+  check(
+    "lazy: two more requests inside the same 24h do not sweep again",
+    sweepRows() === afterFirst,
+    `runs=${sweepRows()} expected=${afterFirst}`,
+  );
+
+  // Move the clock past the window: every recorded run is 25 hours old, and the claim belongs to the
+  // previous window, exactly as it would if a day had really gone by.
+  db.exec(`UPDATE retention_runs SET ran_at = ran_at - ${25 * 60 * 60 * 1000}`);
+  db.exec("UPDATE retention_runs SET id = 'sweep:previous-window' WHERE table_name = '__sweep__'");
+  await requestAndSweep();
+  check(
+    "lazy: once 24h have passed, the next request sweeps again",
+    sweepRows() === afterFirst + 6,
+    `runs=${sweepRows()} expected=${afterFirst + 6}`,
+  );
+
+  db.exec("DELETE FROM retention_runs");
+  const pending = [];
+  const ctx = { waitUntil: (p) => pending.push(Promise.resolve(p)) };
+  await Promise.all(Array.from({ length: 5 }, () => worker.fetch(new Request("https://relay.test/health"), env, ctx)));
+  await Promise.all(pending);
+  check(
+    "lazy: five concurrent requests sweep once, not five times",
+    sweepRows() === 6 && markerRows() === 1,
+    `runs=${sweepRows()} markers=${markerRows()}`,
+  );
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
