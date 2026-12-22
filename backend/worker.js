@@ -307,6 +307,7 @@ async function handleRequest(request, env, ctx) {
     }
 
     if (path === "/v1/ws/child") return await childSocket(request, env);
+    if (path === "/v1/ws/parent") return await parentSocket(request, env);
     if (path.startsWith("/v1/photo/") && request.method === "GET") {
       // Old relay contract: photos are live-only there, so this path always said 410.
       return json({ error: "photos_are_live_only", message: "photos are delivered live and never stored" }, 410);
@@ -1187,4 +1188,125 @@ async function householdBoth(env, device) {
     revoked: Boolean(d.revoked_at),
   }));
   return json({ household_id: device.household_id, children, devices }, 200);
+}
+
+/**
+ * /v1/ws/parent — the old relay's parent channel, without a Durable Object.
+ *
+ * The old relay held the socket in a Durable Object and pushed events and photos the moment they
+ * were written. A Worker cannot reach a socket held by another isolate, so this channel uses the
+ * app's own ping as its clock: it flushes once on connect and again on every inbound frame. The
+ * app pings every ~25 s, so the worst case is a 25 s delay — the frames it receives are the old
+ * ones, byte for byte: {type:"event"}, {type:"photo"} followed by the JPEG as a binary frame,
+ * {type:"revoked"}, {type:"pong", at}.
+ *
+ * A photo delivered here counts as fetched: it is stamped and freed, exactly like a GET /v1/photo.
+ */
+async function parentSocket(request, env) {
+  const upgrade = request.headers.get("Upgrade") || "";
+  if (upgrade.toLowerCase() !== "websocket") return json({ error: "expected_websocket" }, 426);
+
+  const auth = await authenticate(request, env, new Uint8Array(0));
+  if (auth.error) return oldError(auth.status, auth.error);
+  const device = await deviceRow(env, auth.deviceId);
+  if (!device || device.revoked_at) return oldError(403, "device_revoked");
+  if (device.role !== "parent") return oldError(403, "not_parent");
+
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  server.accept();
+
+  const householdId = device.household_id;
+  let eventCursor = 0;
+  let photoCursor = 0;
+  let closed = false;
+
+  const send = (obj) => {
+    if (closed) return;
+    try {
+      server.send(JSON.stringify(obj));
+    } catch (e) {
+      closed = true;
+    }
+  };
+
+  const flush = async () => {
+    if (closed || !householdId) return;
+    // Oldest first, bounded: a reconnect must not dump the whole history in one go.
+    const events = await env.DB.prepare(
+      "SELECT id, device_id, type, kind, message, payload, ts FROM events WHERE household_id = ? AND ts > ? ORDER BY ts ASC LIMIT 50",
+    )
+      .bind(householdId, eventCursor)
+      .all();
+    for (const r of events.results || []) {
+      let extra = {};
+      if (r.payload) {
+        try {
+          extra = JSON.parse(r.payload) || {};
+        } catch (e) {
+          extra = {};
+        }
+      }
+      send({
+        type: "event",
+        event: {
+          id: r.id,
+          device_id: r.device_id,
+          created_at: toSeconds(Number(r.ts)),
+          type: r.type,
+          kind: r.kind || r.type,
+          message: r.message || r.kind || r.type,
+          ...extra,
+        },
+      });
+      if (Number(r.ts) > eventCursor) eventCursor = Number(r.ts);
+    }
+
+    const photos = await env.DB.prepare(
+      "SELECT id, kind, bytes_b64, size, created_at FROM photos WHERE household_id = ? AND created_at > ? AND fetched_at IS NULL ORDER BY created_at ASC LIMIT 10",
+    )
+      .bind(householdId, photoCursor)
+      .all();
+    for (const p of photos.results || []) {
+      const bytes = b64ToBytes(p.bytes_b64);
+      send({
+        type: "photo",
+        id: p.id,
+        kind: p.kind || "back",
+        bytes: Number(p.size),
+        sha256: await sha256Hex(bytes),
+        created_at: toSeconds(Number(p.created_at)),
+      });
+      try {
+        server.send(bytes.buffer);
+      } catch (e) {
+        closed = true;
+      }
+      // Delivered is fetched: the quota frees up and the row is cleaned on the next sweep.
+      await env.DB.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").bind(nowMs(), p.id).run();
+      if (Number(p.created_at) > photoCursor) photoCursor = Number(p.created_at);
+    }
+  };
+
+  server.addEventListener("message", async (event) => {
+    let type = "";
+    try {
+      type = JSON.parse(event.data).type || "";
+    } catch (e) {
+      type = "";
+    }
+    if (type === "ping") send({ type: "pong", at: toSeconds(nowMs()) });
+    try {
+      await flush();
+    } catch (e) {
+      // A failed flush must not kill the socket; the next frame tries again.
+    }
+  });
+
+  try {
+    await flush();
+  } catch (e) {
+    // same: the socket stays open
+  }
+  return new Response(null, { status: 101, webSocket: client });
 }
