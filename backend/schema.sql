@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS device_bindings (
   id TEXT PRIMARY KEY,
   household_id TEXT NOT NULL,
   device_id TEXT NOT NULL,
-  bound_at INTEGER NOT NULL
+  bound_at INTEGER NOT NULL,
+  revoked_at INTEGER               -- set when the parent unbinds the device; the row stays as history
 );
 
 CREATE TABLE IF NOT EXISTS locations (
@@ -91,10 +92,12 @@ CREATE TABLE IF NOT EXISTS photos (
   household_id TEXT NOT NULL,
   device_id TEXT NOT NULL,
   kind TEXT,
-  bytes_b64 TEXT NOT NULL,
+  r2_key TEXT NOT NULL,            -- the bytes live in R2; D1 keeps the pointer and the owner
   size INTEGER NOT NULL,
+  content_type TEXT,
   created_at INTEGER NOT NULL,
-  fetched_at INTEGER
+  fetched_at INTEGER,
+  deleted_at INTEGER               -- set when an R2 delete failed, so the sweep retries it
 );
 
 CREATE TABLE IF NOT EXISTS pair_codes (
@@ -123,3 +126,23 @@ CREATE INDEX IF NOT EXISTS idx_commands_device ON commands (device_id, acked_at,
 CREATE INDEX IF NOT EXISTS idx_events_household ON events (household_id, ts);
 CREATE INDEX IF NOT EXISTS idx_locations_device ON locations (device_id, ts);
 CREATE INDEX IF NOT EXISTS idx_photos_household ON photos (household_id, created_at);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id TEXT PRIMARY KEY,
+  household_id TEXT,
+  actor_device_id TEXT,
+  action TEXT NOT NULL,            -- device_revoked | device_deleted | account_deleted | register | pair_claim
+  target TEXT,
+  meta TEXT,
+  ts INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_household ON audit_log (household_id, ts);
+
+CREATE TABLE IF NOT EXISTS retention_runs (
+  id TEXT PRIMARY KEY,
+  table_name TEXT NOT NULL,
+  deleted INTEGER NOT NULL,
+  ran_at INTEGER NOT NULL,
+  note TEXT
+);
