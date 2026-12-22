@@ -92,12 +92,10 @@ CREATE TABLE IF NOT EXISTS photos (
   household_id TEXT NOT NULL,
   device_id TEXT NOT NULL,
   kind TEXT,
-  r2_key TEXT NOT NULL,            -- the bytes live in R2; D1 keeps the pointer and the owner
-  size INTEGER NOT NULL,
-  content_type TEXT,
+  bytes_b64 TEXT NOT NULL,         -- the JPEG itself, base64. Capped by MAX_PHOTO_BYTES and the quota
+  size INTEGER NOT NULL,           -- the raw byte length, which is what the quota counts
   created_at INTEGER NOT NULL,
-  fetched_at INTEGER,
-  deleted_at INTEGER               -- set when an R2 delete failed, so the sweep retries it
+  fetched_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS pair_codes (
