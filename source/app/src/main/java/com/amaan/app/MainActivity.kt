@@ -176,6 +176,7 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var photoAllowed by remember { mutableStateOf(s.photoRequestsAllowed) }
+    var streamAllowed by remember { mutableStateOf(s.streamAllowed) }
     var tick by remember { mutableIntStateOf(0) }
 
     val fgPerms = remember {
@@ -195,6 +196,9 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             if (Build.VERSION.SDK_INT >= 26) act.startForegroundService(svc) else act.startService(svc)
             GuardWatchdog.schedule(act)
         } else {
+            // The parent must hear about this. Protection stopping silently is exactly the case a
+            // monitoring app cannot leave unexplained.
+            StopReporter.report(act, "الحماية اتوقفت من فون ${s.childName}")
             GuardWatchdog.cancel(act)
             act.stopService(svc)
         }
@@ -361,6 +365,28 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
         }
 
         Card {
+            Text("بث الكاميرا", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("بث الكاميرا من والدي", color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                Switch(
+                    checked = streamAllowed,
+                    onCheckedChange = {
+                        streamAllowed = it
+                        s.streamAllowed = it
+                    }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (streamAllowed) "مفتوح: لو والدك طلب بث، التطبيق بياخد صور متتابعة ٣٠ ثانية ويبعتهم."
+                else "مقفول (الافتراضي): مفيش بث، ووالدك بيوصله إن الطلب اترفض.",
+                color = if (streamAllowed) Color(0xFFFFD54F) else Color.White,
+                fontSize = 12.sp,
+            )
+        }
+
+        Card {
             Text("النطاق الجغرافي", color = Teal, fontSize = 15.sp)
             Spacer(Modifier.height(6.dp))
             if (s.geofenceArmed && s.geofenceRadius > 0f) {
@@ -421,6 +447,7 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             )
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = {
+                StopReporter.report(act, "الموافقة اتسحبت على فون ${s.childName}. الحماية وقفت")
                 s.guardOn = false
                 GuardWatchdog.cancel(act)
                 act.stopService(Intent(act, GuardService::class.java))
