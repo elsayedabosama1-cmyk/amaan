@@ -14,7 +14,8 @@ interface RemoteTransport {
     suspend fun sendStatus(status: Status)
     suspend fun sendLocation(location: Location)
     suspend fun sendAlert(kind: String, message: String)
-    suspend fun sendPhoto(file: File, kind: String)
+    /** True only when the relay accepted the photo; false means the caller must keep it. */
+    suspend fun sendPhoto(file: File, kind: String): Boolean
 }
 
 /** Does nothing: used only when the device is not paired yet. */
@@ -22,7 +23,7 @@ object NoopTransport : RemoteTransport {
     override suspend fun sendStatus(status: Status) = Unit
     override suspend fun sendLocation(location: Location) = Unit
     override suspend fun sendAlert(kind: String, message: String) = Unit
-    override suspend fun sendPhoto(file: File, kind: String) = Unit
+    override suspend fun sendPhoto(file: File, kind: String) = false
 }
 
 /** Single injection point, so no class reaches for a global transport of its own. */
