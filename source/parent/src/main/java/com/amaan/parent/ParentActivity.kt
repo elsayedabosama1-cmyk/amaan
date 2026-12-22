@@ -31,7 +31,6 @@ private val Ink = Color(0xFF142C50)
 private val Muted = Color(0xFF667995)
 private val Page = Color(0xFFF3F7FD)
 private val Line = Color(0xFFE1EAF5)
-private val Green = Color(0xFF159B62)
 
 class ParentActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,7 +101,7 @@ private fun ParentHeader() {
                 Text("Amaan  •  معًا لأمان أكبر", color = Color(0xFFD9E8FA), fontSize = 11.sp)
             }
             Box(Modifier.size(42.dp).clip(CircleShape).background(Color.White.copy(alpha = .14f)), contentAlignment = Alignment.Center) {
-                Text("♟", color = Color.White, fontSize = 20.sp)
+                Text("♢", color = Color.White, fontSize = 24.sp)
             }
             Spacer(Modifier.width(10.dp))
             Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFFDAE9F9)), contentAlignment = Alignment.Center) {
@@ -134,11 +133,11 @@ private fun ProtectionSummary() {
         border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFD9E8F5))
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 17.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFFE2F7EE)), contentAlignment = Alignment.Center) {
-                Text("✓", color = Green, fontSize = 38.sp, fontWeight = FontWeight.Bold)
+            Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFFFFF6E8)), contentAlignment = Alignment.Center) {
+                Text("…", color = Gold, fontSize = 34.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.width(14.dp))
-            Box(Modifier.width(2.dp).height(58.dp).background(Color(0xFF9AD8C1)))
+            Box(Modifier.width(2.dp).height(58.dp).background(Color(0xFFE8D5B2)))
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                 Surface(color = Color(0xFFF1F4F8), shape = RoundedCornerShape(30.dp)) {
