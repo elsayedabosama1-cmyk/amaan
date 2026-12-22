@@ -666,6 +666,8 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const oldPhoto = await putPhoto(kid, new Uint8Array([7, 7, 7]));
   db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
   const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
+  const fetchedPhoto = await putPhoto(kid, new Uint8Array([6, 6, 6]));
+  db.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").run(now, fetchedPhoto.body.id);
 
   await runSweep();
 
@@ -675,8 +677,10 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("retention: a 181-day-old audit row is deleted and a 100-day-old one kept", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 0 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
-  check("retention: an 8-day-old photo is deleted and a fresh one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
-  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
+  check("retention: an 8-day-old photo is deleted and a fresh uncollected one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
+  check("retention: a fetched photo is deleted at the next sweep", rowsOf("SELECT id FROM photos WHERE id = ?", fetchedPhoto.body.id).length === 0, "fetched photo");
+  check("retention: audit rows are not deleted before a separate policy is approved", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
+  check("retention: every automatically purged table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 5, "runs");
 }
 
 // ---------------------------------------------------------------- 24. photo quotas and the storage counter
