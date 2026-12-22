@@ -59,27 +59,22 @@ private fun ParentHomeApp() {
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            if (selected == "الإعدادات") {
-                                item { LegalScreen() }
-                            } else {
-                                item { ProtectionSummary() }
-                                item {
-                                    SectionHeading("أبناؤنا", "👨‍👩‍👧")
-                                    ChildCard(onClick = { showChild = true })
+                            when (selected) {
+                                "الإعدادات" -> item { LegalScreen() }
+                                "الأبناء" -> item { ChildrenScreen(onOpenChild = { showChild = true }) }
+                                "الخريطة" -> item { MapScreen() }
+                                "التنبيهات" -> item { AlertsScreen() }
+                                else -> {
+                                    item { ProtectionSummary() }
+                                    item {
+                                        SectionHeading("أبناؤنا", "👨‍👩‍👧")
+                                        ChildCard(onClick = { showChild = true })
+                                    }
+                                    item { AlertsSection() }
                                 }
-                                item { AlertsSection() }
                             }
                         }
                         BottomNavigation(selected = selected, onSelect = { selected = it })
-                    }
-                    if (selected != "الرئيسية") {
-                        Surface(
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp, start = 28.dp, end = 28.dp),
-                            shape = RoundedCornerShape(14.dp), color = DeepBlue, shadowElevation = 8.dp
-                        ) {
-                            Text("قسم $selected — سيتم ربطه في مرحلته", color = Color.White,
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp), fontSize = 13.sp)
-                        }
                     }
                 }
             }
@@ -262,6 +257,90 @@ private fun BottomNavigation(selected: String, onSelect: (String) -> Unit) {
                     Text(glyph, color = if (active) Blue else Muted, fontSize = 24.sp)
                     Text(label, color = if (active) Blue else Ink, fontSize = 10.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChildrenScreen(onOpenChild: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("الأبناء", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+            shadowElevation = 2.dp
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Text("♧", color = Blue, fontSize = 38.sp)
+                Text("لا توجد ملفات مرتبطة حتى الآن", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "ستظهر هنا ملفات الأبناء بعد إنشاء ملف وربط جهاز بموافقة واضحة.",
+                    color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
+                )
+                Text(
+                    "لا توجد بيانات فعلية لعرضها حاليًا.",
+                    color = Muted, fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MapScreen() {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("الخريطة", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(280.dp),
+            color = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Line)
+        ) {
+            Column(
+                Modifier.fillMaxSize().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("⌖", color = Blue, fontSize = 48.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("الموقع غير متاح", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "ستظهر المواقع هنا بعد الربط وتفعيل مشاركة الموقع بموافقة واضحة.",
+                    color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlertsScreen() {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("التنبيهات", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Line)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("♢", color = Blue, fontSize = 38.sp)
+                Text("لا توجد تنبيهات مسجلة", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "سيظهر سجل التنبيهات بعد تفعيل مصادر البيانات. لن نعرض تنبيهات تجريبية كأنها حقيقية.",
+                    color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
+                )
             }
         }
     }
