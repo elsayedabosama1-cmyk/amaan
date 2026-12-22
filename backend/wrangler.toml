@@ -1,0 +1,10 @@
+name = "amaan-backend"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# The D1 database the worker stores everything in. Set database_id after `wrangler d1 create`,
+# or point it at the existing database if this replaces the deployed relay.
+[[d1_databases]]
+binding = "DB"
+database_name = "amaan-relay"
+database_id = "REPLACE_WITH_D1_ID"
