@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: source
@@ -31,9 +31,27 @@ jobs:
             platforms;android-36
             build-tools;36.0.0
           accept-android-sdk-licenses: true
+      - name: Verify toolchain
+        run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed
       - name: Build parent debug APK
-        run: gradle --no-daemon --stacktrace :parent:assembleDebug
-      - uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace --info :parent:assembleDebug 2>&1 | tee parent-build.log
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: amaan-parent-build-diagnostics
+          path: source/parent-build.log
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload parent debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
           name: amaan-parent-debug
           path: source/parent/build/outputs/apk/debug/parent-debug.apk
