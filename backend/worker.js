@@ -17,6 +17,10 @@ const MAX_QUERY_BYTES = 512;
 const MAX_QUERY_PAIRS = 10;
 const MAX_QUERY_KEY = 64;
 const PHOTO_TTL_DAYS = 7;
+// D1 holds the photo bytes, so a household cannot be allowed to fill the database. These two numbers
+// are the whole safety margin; raise them only after checking the free-plan storage (500 MB).
+const MAX_PHOTOS_PER_HOUSEHOLD = 60;
+const MAX_PHOTO_BYTES_PER_HOUSEHOLD = 16 * 1024 * 1024;
 const RATE_LIMIT_PER_MINUTE = 120;
 
 /* ------------------------------------------------------------------ small helpers */
@@ -34,6 +38,23 @@ function b64uToBytes(s) {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
   const b64 = (s + pad).replace(/-/g, "+").replace(/_/g, "/");
   const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToB64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+/** Plain base64 in, bytes out: the same alphabet bytesToB64 writes. */
+function b64ToBytes(s) {
+  const bin = atob(String(s));
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
@@ -303,6 +324,8 @@ export default {
           return await listChildren(env, device);
         case "/v1/events":
           return await listEvents(env, device, url);
+        case "/v1/storage":
+          return await storageStats(env, device);
         case "/v1/household":
           return await householdInfo(env, device);
         case "/v1/device/revoke":
@@ -563,22 +586,12 @@ async function deleteDevice(request, env, device, bodyBytes) {
   return json({ deleted: true, device_id: target.id }, 200);
 }
 
-/** Removes every photo object for a device (or a whole household) from R2. */
+/** Photos are rows in D1, so removing them is one statement per owner. */
 async function deletePhotoObjects(env, householdId, deviceId) {
-  const sql = deviceId
-    ? "SELECT id, r2_key FROM photos WHERE household_id = ? AND device_id = ?"
-    : "SELECT id, r2_key FROM photos WHERE household_id = ?";
-  const args = deviceId ? [householdId, deviceId] : [householdId];
-  const rows = await env.DB.prepare(sql).bind(...args).all();
-  for (const row of rows.results || []) {
-    if (env.PHOTOS) {
-      try {
-        await env.PHOTOS.delete(row.r2_key);
-      } catch (e) {
-        await env.DB.prepare("UPDATE photos SET deleted_at = ? WHERE id = ?").bind(nowMs(), row.id).run();
-        continue;
-      }
-    }
+  if (deviceId) {
+    await env.DB.prepare("DELETE FROM photos WHERE household_id = ? AND device_id = ?").bind(householdId, deviceId).run();
+  } else {
+    await env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId).run();
   }
 }
 
@@ -652,24 +665,37 @@ async function storePhoto(env, device, bodyBytes, request) {
   if (!device.household_id) return json({ error: "not_paired" }, 409);
   if (!bodyBytes || bodyBytes.length === 0) return json({ error: "empty_photo" }, 400);
   if (bodyBytes.length > MAX_PHOTO_BYTES) return json({ error: "photo_too_large", max: MAX_PHOTO_BYTES }, 413);
-  if (!env.PHOTOS) return json({ error: "photo_storage_unavailable" }, 503);
   const kind = (request.headers.get("x-amaan-kind") || "back").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 20) || "back";
-  const id = newId("ph");
-  const key = `h/${device.household_id}/d/${device.id}/${id}`;
-  // R2 first: a row that points at a missing object would be a broken photo the parent can never
-  // open, while an object without a row is invisible and gets swept by retention.
-  await env.PHOTOS.put(key, bodyBytes, { httpMetadata: { contentType: "image/jpeg" } });
-  try {
-    await env.DB.prepare(
-      "INSERT INTO photos (id, household_id, device_id, kind, r2_key, size, content_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).bind(id, device.household_id, device.id, kind, key, bodyBytes.length, "image/jpeg", nowMs()).run();
-  } catch (e) {
-    try { await env.PHOTOS.delete(key); } catch (e2) { /* the sweep will not see it either way */ }
-    throw e;
+
+  // Quota first, and refused clearly: a household that hits the ceiling gets a named error, not a
+  // full database and a 500 for everyone.
+  const used = await env.DB.prepare(
+    "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes FROM photos WHERE household_id = ?",
+  ).bind(device.household_id).first();
+  const count = used ? used.photos : 0;
+  const bytes = used ? used.bytes : 0;
+  if (count >= MAX_PHOTOS_PER_HOUSEHOLD) {
+    return json({ error: "photo_quota_exceeded", reason: "count", limit: MAX_PHOTOS_PER_HOUSEHOLD, used: count }, 413);
   }
-  // The bytes stay in R2 until the parent fetches them or retention takes them: a photo must not be
-  // lost because the parent phone happened to be asleep when it was taken.
-  return json({ ok: true, id }, 201);
+  if (bytes + bodyBytes.length > MAX_PHOTO_BYTES_PER_HOUSEHOLD) {
+    return json({
+      error: "photo_quota_exceeded",
+      reason: "bytes",
+      limit: MAX_PHOTO_BYTES_PER_HOUSEHOLD,
+      used: bytes,
+    }, 413);
+  }
+
+  const id = newId("ph");
+  await env.DB.prepare(
+    "INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).bind(id, device.household_id, device.id, kind, bytesToB64(bodyBytes), bodyBytes.length, nowMs()).run();
+  // The bytes stay here until the parent fetches them: a photo must not be lost because the parent
+  // phone happened to be asleep at the moment it was taken.
+  return json(
+    { ok: true, id, quota: { photos_left: MAX_PHOTOS_PER_HOUSEHOLD - count - 1, bytes_left: MAX_PHOTO_BYTES_PER_HOUSEHOLD - bytes - bodyBytes.length } },
+    201,
+  );
 }
 
 async function sendPhoto(env, device, url) {
@@ -678,17 +704,11 @@ async function sendPhoto(env, device, url) {
   const row = await env.DB.prepare("SELECT * FROM photos WHERE id = ?").bind(id).first();
   if (!row) return json({ error: "not_found" }, 404);
   if (row.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
-  if (!env.PHOTOS) return json({ error: "photo_storage_unavailable" }, 503);
-  const object = await env.PHOTOS.get(row.r2_key);
-  if (!object) return json({ error: "photo_missing" }, 410);
   await env.DB.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").bind(nowMs(), id).run();
-  return new Response(object.body, {
+  const bytes = b64ToBytes(row.bytes_b64);
+  return new Response(bytes, {
     status: 200,
-    headers: {
-      "content-type": row.content_type || "image/jpeg",
-      "x-amaan-kind": row.kind || "back",
-      "x-amaan-ts": String(row.created_at),
-    },
+    headers: { "content-type": "image/jpeg", "x-amaan-kind": row.kind || "back", "x-amaan-ts": String(row.created_at) },
   });
 }
 
@@ -729,6 +749,42 @@ async function listEvents(env, device, url) {
     ts: r.ts,
   }));
   return json({ events }, 200);
+}
+
+/**
+ * A plain counter for the operator: how many rows each table holds, and how much of its photo quota a
+ * household has used. Row counts, not bytes on disk — a Worker cannot ask D1 for page sizes.
+ */
+async function storageStats(env, device) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  const tables = [
+    "users", "households", "devices", "device_keys", "device_bindings", "locations", "device_status",
+    "safe_zones", "events", "commands", "photos", "pair_codes", "nonces", "rate_limits", "audit_log",
+    "retention_runs",
+  ];
+  const counts = {};
+  for (const table of tables) {
+    const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first();
+    counts[table] = row ? row.n : 0;
+  }
+  const mine = await env.DB.prepare(
+    "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes, COALESCE(SUM(LENGTH(bytes_b64)), 0) AS stored " +
+      "FROM photos WHERE household_id = ?",
+  ).bind(device.household_id).first();
+  return json({
+    tables: counts,
+    photos: {
+      household: {
+        count: mine ? mine.photos : 0,
+        bytes: mine ? mine.bytes : 0,
+        stored_bytes: mine ? mine.stored : 0,
+        max_count: MAX_PHOTOS_PER_HOUSEHOLD,
+        max_bytes: MAX_PHOTO_BYTES_PER_HOUSEHOLD,
+      },
+      all_households: counts.photos,
+    },
+    note: "row counts, not database bytes: D1 does not expose a page-level size from a Worker",
+  }, 200);
 }
 
 async function householdInfo(env, device) {
@@ -865,23 +921,9 @@ async function purge(env, table, keyColumn, column, cutoff, extra = "", limit = 
   return total;
 }
 
-/** Photos: the object goes first. If R2 fails, the row stays and the next run tries again. */
+/** Photos: a straight delete past the window. */
 async function purgePhotos(env, cutoff) {
-  const rows = await env.DB.prepare("SELECT id, r2_key FROM photos WHERE created_at < ? LIMIT 100").bind(cutoff).all();
-  let deleted = 0;
-  for (const row of rows.results || []) {
-    if (env.PHOTOS) {
-      try {
-        await env.PHOTOS.delete(row.r2_key);
-      } catch (e) {
-        await env.DB.prepare("UPDATE photos SET deleted_at = ? WHERE id = ?").bind(nowMs(), row.id).run();
-        continue;
-      }
-    }
-    await env.DB.prepare("DELETE FROM photos WHERE id = ?").bind(row.id).run();
-    deleted++;
-  }
-  return deleted;
+  return purge(env, "photos", "id", "created_at", cutoff);
 }
 
 async function runRetention(env) {
