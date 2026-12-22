@@ -229,10 +229,23 @@ class GuardService : LifecycleService() {
                     val kind = if (command.front) "front" else "back"
                     val delivered = TransportHolder.current.sendPhoto(file, kind)
                     if (!delivered) {
+                        val code = RelayTransport.lastCode
+                        // A full quota is not something retrying can fix: the space only frees up
+                        // when the parent opens the stored photos. Drop the capture instead of
+                        // leaving it in the retry queue for ever, and say the real reason.
+                        if (code == 413) {
+                            file.delete()
+                            runCatching {
+                                TransportHolder.current.sendAlert(
+                                    "photo_failed",
+                                    "مساحة الصور خلصت. ولي الأمر لازم يفتح الصور المستلمة عشان المساحة تتحرر.",
+                                )
+                            }
+                            throw IllegalStateException("photo quota full: code 413")
+                        }
                         // Keep the capture and try again when the channel is back, and tell the
                         // parent the actual reason instead of letting the command look successful.
                         PhotoRetry.keep(this, file, kind)
-                        val code = RelayTransport.lastCode
                         runCatching {
                             TransportHolder.current.sendAlert(
                                 "photo_failed",

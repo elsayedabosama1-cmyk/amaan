@@ -7,8 +7,9 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Sends the documented shapes to the relay. A photo is only ever sent live: if the parent is not
- * connected, the relay drops it, and nothing is stored anywhere.
+ * Sends the documented shapes to the relay. A photo is stored in the relay's database until the
+ * parent fetches it (one fetch is enough: the next cleanup sweep deletes it) or until seven days
+ * pass, whichever comes first.
  */
 class RelayTransport(private val client: RelayClient) : RemoteTransport {
 

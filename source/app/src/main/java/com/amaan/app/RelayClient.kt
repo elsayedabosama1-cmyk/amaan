@@ -110,7 +110,13 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         }
         val code = response.code
         val ok = code == 200 || code == 201
-        settings.lastError = if (ok) "" else "رفع الصورة: HTTP $code: " + response.peekBody(400).string()
+        settings.lastError = when {
+            ok -> ""
+            // The household's photo quota is full. Nothing about this capture can change that: the
+            // space frees up when the parent opens the stored photos, so retrying is pointless.
+            code == 413 -> "مساحة الصور خلصت. ولي الأمر لازم يفتح الصور المستلمة عشان المساحة تتحرر، وبعدها تتبعت صورة جديدة."
+            else -> "رفع الصورة: HTTP $code: " + response.peekBody(400).string()
+        }
         if (ok) settings.lastSendAt = System.currentTimeMillis()
         response.close()
         return code
@@ -161,7 +167,7 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         val ts = System.currentTimeMillis() / 1000
         val nonceBytes = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val nonce = android.util.Base64.encodeToString(nonceBytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
-        val message = "$method\n$path\n${sha256Hex(body)}\n$ts\n$nonce"
+        val message = "$method\n${canonicalPath(path)}\n${sha256Hex(body)}\n$ts\n$nonce"
         return mapOf(
             "x-amaan-device" to settings.deviceId,
             "x-amaan-ts" to ts.toString(),
@@ -169,6 +175,35 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
             "x-amaan-sig" to DeviceKey.sign(ctx, message),
         )
     }
+
+    /**
+     * The signed form of a path plus its query, exactly as the Worker rebuilds it: keys and values
+     * decoded, pairs sorted by key then value, each side re-encoded RFC 3986, joined with `&`.
+     * A path with no query is signed as itself, with no `?` appended.
+     */
+    private fun canonicalPath(pathWithQuery: String): String {
+        val parts = pathWithQuery.split("?", limit = 2)
+        val path = parts[0]
+        if (parts.size < 2 || parts[1].isEmpty()) return path
+        val pairs = parts[1].split("&").filter { it.isNotEmpty() }.map { pair ->
+            val kv = pair.split("=", limit = 2)
+            decode(kv[0]) to decode(if (kv.size > 1) kv[1] else "")
+        }.sortedWith(compareBy<Pair<String, String>>({ it.first }, { it.second }))
+        return path + "?" + pairs.joinToString("&") { (k, v) -> rfc3986(k) + "=" + rfc3986(v) }
+    }
+
+    private fun decode(s: String): String =
+        runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+    /** encodeURIComponent plus the five characters JavaScript leaves alone and RFC 3986 does not. */
+    private fun rfc3986(s: String): String =
+        java.net.URLEncoder.encode(s, "UTF-8")
+            .replace("+", "%20")
+            .replace("!", "%21")
+            .replace("'", "%27")
+            .replace("(", "%28")
+            .replace(")", "%29")
+            .replace("*", "%2A")
 
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

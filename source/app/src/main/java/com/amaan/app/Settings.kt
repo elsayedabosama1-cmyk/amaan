@@ -15,7 +15,9 @@ class Settings(ctx: Context) {
     var childName: String get() = sp.getString("child_name", "ابنتي") ?: "ابنتي"; set(v) { sp.edit().putString("child_name", v.trim()).apply() }
 
     // --- relay ---
-    var relayUrl: String get() = sp.getString("relay_url", "") ?: ""; set(v) { sp.edit().putString("relay_url", v.trim()).apply() }
+    // The working relay is the default, so a fresh install reaches it without anyone typing a URL.
+    // The field stays editable: a family that runs its own relay changes it on the phone.
+    var relayUrl: String get() = sp.getString("relay_url", DEFAULT_RELAY_URL) ?: DEFAULT_RELAY_URL; set(v) { sp.edit().putString("relay_url", v.trim()).apply() }
     var deviceId: String get() = sp.getString("device_id", "") ?: ""; set(v) { sp.edit().putString("device_id", v).apply() }
     var registered: Boolean get() = sp.getBoolean("registered", false); set(v) { sp.edit().putBoolean("registered", v).apply() }
     var householdId: String get() = sp.getString("household_id", "") ?: ""; set(v) { sp.edit().putString("household_id", v).apply() }
@@ -73,6 +75,9 @@ class Settings(ctx: Context) {
     private companion object {
         /** One lock for every Settings instance: two commands can run at the same time. */
         val idLock = Any()
+
+        /** Where this build points when nobody has typed anything: the live staging relay. */
+        const val DEFAULT_RELAY_URL = "https://amaan-backend-staging.elsayedabosama1.workers.dev"
     }
 
     /** Clears the pairing here after the parent revoked this device. The device cannot do this itself. */
