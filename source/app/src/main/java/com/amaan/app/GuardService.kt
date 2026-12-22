@@ -105,6 +105,7 @@ class GuardService : LifecycleService() {
 
         // Anything the phone could not send while it was offline (a stop notice, for one) goes out now.
         StopReporter.flush(this)
+        PhotoRetry.flush(this)
 
         // First contact right after pairing: the parent should see this phone immediately, not
         // after the next beacon interval.
@@ -225,7 +226,22 @@ class GuardService : LifecycleService() {
                 alert("📸 بيتم التقاط صورة دلوقتي لأن والدك طلبها")
                 val file = CameraTools.capture(this, this, command.front)
                 if (file != null) {
-                    TransportHolder.current.sendPhoto(file, if (command.front) "front" else "back")
+                    val kind = if (command.front) "front" else "back"
+                    val delivered = TransportHolder.current.sendPhoto(file, kind)
+                    if (!delivered) {
+                        // Keep the capture and try again when the channel is back, and tell the
+                        // parent the actual reason instead of letting the command look successful.
+                        PhotoRetry.keep(this, file, kind)
+                        val code = RelayTransport.lastCode
+                        runCatching {
+                            TransportHolder.current.sendAlert(
+                                "photo_failed",
+                                "الصورة اتلقطت بس الرفع فشل (كود $code). هحاول تاني لما الشبكة ترجع.",
+                            )
+                        }
+                        throw IllegalStateException("photo upload failed: code $code")
+                    }
+                    file.delete()
                 } else {
                     val why = CameraTools.lastError.ifBlank { "سبب غير معروف" }
                     TransportHolder.current.sendAlert("error", "الكاميرا مش راضية تصور: $why")
