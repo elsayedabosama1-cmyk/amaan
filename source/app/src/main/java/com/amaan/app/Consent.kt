@@ -9,11 +9,16 @@ import android.content.SharedPreferences
  * so the phone has to read the new text again before the app can switch back on.
  */
 object ConsentText {
-    const val VERSION = "1.0"
+    const val VERSION = "1.1"
 
     const val CAMERA =
         "الكاميرا: التطبيق يقدر يفتح كاميرا الجهاز ويصوّر صورة عادية أو سيلفي وقت ما والدك يطلبها من التطبيق بتاعه — وبس. " +
             "مش بيصوّر في أي وقت تاني، وبيظهر إشعار على الشاشة كل مرة يتصوّر فيها، وتقدري تقفلي طلبات الصور من الإعدادات."
+
+    const val STREAM =
+        "بث الكاميرا: لو والدك طلب بث، التطبيق بياخد صور متتابعة من الكاميرا الأمامية لمدة ٣٠ ثانية " +
+            "(صورة كل ثانيتين تقريبًا) وبيبعتهم له. البث مقفول افتراضيًا، ومش بيشتغل غير لما تتفعّل من الشاشة دي، " +
+            "وتقدري تقفليه في أي وقت."
 
     const val LOCATION =
         "الموقع: التطبيق يبعت موقع الجهاز لوالدك أوتوماتيك كل ٣٠ دقيقة، وده الإعداد الافتراضي. " +
@@ -23,7 +28,7 @@ object ConsentText {
         "إعادة التشغيل: لو الجهاز اتعمله ريستارت، الحماية بترجع تشتغل لوحدها من غير ما حد يفتح التطبيق — " +
             "لو كانت شغالة قبل الريستارت."
 
-    val POINTS: List<String> = listOf(CAMERA, LOCATION, REBOOT)
+    val POINTS: List<String> = listOf(CAMERA, LOCATION, STREAM, REBOOT)
 
     fun fullText(): String = POINTS.joinToString("\n\n")
 }
