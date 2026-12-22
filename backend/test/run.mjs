@@ -17,6 +17,10 @@ class Stmt {
     if (/^\s*SELECT/i.test(this.sql) && /pair_codes/i.test(this.sql)) {
       return new Promise((resolve) => setTimeout(() => resolve(row), 20));
     }
+    // Same idea for the photo usage read: two phones uploading together both see the old usage.
+    if (/^\s*SELECT/i.test(this.sql) && /FROM photos WHERE household_id/i.test(this.sql) && /COUNT\(\*\)/.test(this.sql)) {
+      return new Promise((resolve) => setTimeout(() => resolve(row), 20));
+    }
     return row;
   }
   all() { return { results: db.prepare(this.sql).all(...this.args) }; }
@@ -720,9 +724,75 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("quota: a photo that would pass the byte budget is refused by size", r.status === 413 && r.body.reason === "bytes", JSON.stringify(r.body));
 
   r = await call(v5.parent, "GET", "/v1/storage");
-  check("storage: the parent gets per-table counts and its own photo usage", r.status === 200 && typeof r.body.tables.photos === "number" && r.body.photos.household.max_count === 60, JSON.stringify(r.body.photos));
+  check("storage: the parent gets per-table counts and its own photo usage", r.status === 200 && typeof r.body.tables.photos === "number" && r.body.photos.max_count === 60, JSON.stringify(r.body.photos));
   r = await call(kid5, "GET", "/v1/storage");
   check("storage: a child cannot read the counter", r.status === 403, String(r.status));
+}
+
+// ---------------------------------------------------------------- 25. quotas under concurrent uploads
+{
+  const v6 = await household();
+  const phoneA = await device();
+  await call(phoneA, "POST", "/v1/register", { role: "child", name: "فون", pubkey: phoneA.pubkey });
+  await call(phoneA, "POST", "/v1/pair/claim", { code: v6.code });
+  // Leave room for exactly five more photos, then fire ten at once from two phones.
+  const now = Date.now();
+  for (let i = 0; i < 55; i++) {
+    db.prepare("INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(`pre-${i}`, v6.householdId, phoneA.id, "back", "AAAA", 4, now);
+  }
+  // One household has one child, so the burst comes from that one phone: the race is about
+  // simultaneous requests, not about how many devices exist.
+  const burst = await Promise.all(
+    Array.from({ length: 10 }, (_, i) => putPhoto(phoneA, new Uint8Array([1, 2, 3, i]))),
+  );
+  const accepted = burst.filter((x) => x.status === 201).length;
+  const refused = burst.filter((x) => x.status === 413 && x.body && x.body.error === "photo_quota_exceeded");
+  const stored = rowsOf("SELECT id FROM photos WHERE household_id = ?", v6.householdId).length;
+  check("quota: ten simultaneous uploads cannot cross the 60-photo ceiling", accepted === 5 && stored === 60, `accepted=${accepted} stored=${stored}`);
+  check("quota: every refusal names the reason, the limit and the usage", refused.length === 5 && refused.every((x) => x.body.reason === "count" && x.body.limit === 60 && x.body.used === 60), JSON.stringify(refused.map((x) => x.body)));
+
+  // The byte ceiling under the same kind of race: room for two more 1000-byte photos only.
+  const v7 = await household();
+  const phoneC = await device();
+  await call(phoneC, "POST", "/v1/register", { role: "child", name: "فون", pubkey: phoneC.pubkey });
+  await call(phoneC, "POST", "/v1/pair/claim", { code: v7.code });
+  db.prepare("INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run("fill-bytes", v7.householdId, phoneC.id, "back", "AAAA", 16 * 1024 * 1024 - 2000, now);
+  const burst2 = await Promise.all(Array.from({ length: 5 }, () => putPhoto(phoneC, new Uint8Array(1000))));
+  const accepted2 = burst2.filter((x) => x.status === 201).length;
+  const total = rowsOf("SELECT COALESCE(SUM(size), 0) AS b FROM photos WHERE household_id = ?", v7.householdId)[0].b;
+  check("quota: simultaneous uploads cannot cross the 16 MB ceiling", accepted2 === 2 && total <= 16 * 1024 * 1024, `accepted=${accepted2} total=${total}`);
+  check("quota: the byte refusal names bytes, not count", burst2.filter((x) => x.status === 413).every((x) => x.body.reason === "bytes"), JSON.stringify(burst2.filter((x) => x.status === 413).map((x) => x.body)));
+}
+
+// ---------------------------------------------------------------- 26. the counter never shows another household
+{
+  const v8 = await household();
+  const kidA = await device();
+  await call(kidA, "POST", "/v1/register", { role: "child", name: "أ", pubkey: kidA.pubkey });
+  await call(kidA, "POST", "/v1/pair/claim", { code: v8.code });
+  await putPhoto(kidA, new Uint8Array([5, 5, 5]));
+  await call(kidA, "POST", "/v1/event", { type: "location", lat: 1, lon: 2, ts: Date.now() });
+
+  const v9 = await household();
+  const mine = await call(v9.parent, "GET", "/v1/storage");
+  check("storage: a fresh household sees zero photos and zero events, not the other household's", mine.status === 200 && mine.body.photos.count === 0 && mine.body.tables.events === 0 && mine.body.tables.locations === 0, JSON.stringify(mine.body.tables));
+  check("storage: the household id it reports is its own", mine.body.household_id === v9.householdId, String(mine.body.household_id));
+  const theirs = await call(v8.parent, "GET", "/v1/storage");
+  check("storage: the household that does have data sees exactly its own", theirs.body.photos.count === 1 && theirs.body.tables.events >= 1, JSON.stringify(theirs.body.photos));
+}
+
+// ---------------------------------------------------------------- 27. health actually touches the database
+{
+  const res = await worker.fetch(new Request("https://relay.test/health"), env, {});
+  const body = await res.json();
+  check("health: answers 200 and reports the database as reachable", res.status === 200 && body.ok === true && body.db === "ok", JSON.stringify(body));
+
+  const broken = { DB: { prepare() { throw new Error("no such table"); } } };
+  const res2 = await worker.fetch(new Request("https://relay.test/health"), broken, {});
+  const body2 = await res2.json();
+  check("health: a broken database is reported as 503, not a cheerful 200", res2.status === 503 && body2.ok === false && body2.db === "error", JSON.stringify(body2));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
