@@ -1,8 +1,9 @@
 name: build-apk
 
-# Manual only: nothing here runs on a push, so this file changes no behaviour if it is ever merged.
 on:
   workflow_dispatch:
+  push:
+    branches: [ security-fixes ]
 
 permissions:
   contents: read
