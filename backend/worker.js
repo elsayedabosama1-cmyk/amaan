@@ -281,7 +281,16 @@ export default {
     const path = url.pathname;
 
     try {
-      if (path === "/health") return json({ ok: true, service: "amaan-backend", time: nowMs() });
+      if (path === "/health") {
+        // A 200 that only says "the script is running" proves nothing about the database. This one
+        // touches D1, so a broken binding or a missing table shows up here and not in the app.
+        try {
+          const row = await env.DB.prepare("SELECT 1 AS ok").first();
+          return json({ ok: !!(row && row.ok === 1), service: "amaan-backend", db: "ok", time: nowMs() });
+        } catch (e) {
+          return json({ ok: false, service: "amaan-backend", db: "error", detail: String(e && e.message ? e.message : e) }, 503);
+        }
+      }
 
       if (path === "/v1/ws/child") return await childSocket(request, env);
 
@@ -666,36 +675,51 @@ async function storePhoto(env, device, bodyBytes, request) {
   if (!bodyBytes || bodyBytes.length === 0) return json({ error: "empty_photo" }, 400);
   if (bodyBytes.length > MAX_PHOTO_BYTES) return json({ error: "photo_too_large", max: MAX_PHOTO_BYTES }, 413);
   const kind = (request.headers.get("x-amaan-kind") || "back").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 20) || "back";
+  const id = newId("ph");
+  const now = nowMs();
 
-  // Quota first, and refused clearly: a household that hits the ceiling gets a named error, not a
-  // full database and a 500 for everyone.
-  const used = await env.DB.prepare(
-    "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes FROM photos WHERE household_id = ?",
-  ).bind(device.household_id).first();
-  const count = used ? used.photos : 0;
-  const bytes = used ? used.bytes : 0;
-  if (count >= MAX_PHOTOS_PER_HOUSEHOLD) {
-    return json({ error: "photo_quota_exceeded", reason: "count", limit: MAX_PHOTOS_PER_HOUSEHOLD, used: count }, 413);
-  }
-  if (bytes + bodyBytes.length > MAX_PHOTO_BYTES_PER_HOUSEHOLD) {
+  // The quota check and the write are ONE statement. Reading the usage first and inserting after
+  // would let two phones uploading at the same moment both see room and both take it; here the
+  // condition and the insert are evaluated together, so the ceiling cannot be crossed.
+  const inserted = await env.DB.prepare(
+    "INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) " +
+      "SELECT ?, ?, ?, ?, ?, ?, ? " +
+      "WHERE (SELECT COUNT(*) FROM photos WHERE household_id = ?) < ? " +
+      "AND (SELECT COALESCE(SUM(size), 0) FROM photos WHERE household_id = ?) + ? <= ?",
+  ).bind(
+    id, device.household_id, device.id, kind, bytesToB64(bodyBytes), bodyBytes.length, now,
+    device.household_id, MAX_PHOTOS_PER_HOUSEHOLD,
+    device.household_id, bodyBytes.length, MAX_PHOTO_BYTES_PER_HOUSEHOLD,
+  ).run();
+
+  if (!inserted.meta || inserted.meta.changes !== 1) {
+    const used = await env.DB.prepare(
+      "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes FROM photos WHERE household_id = ?",
+    ).bind(device.household_id).first();
+    const count = used ? used.photos : 0;
+    const bytes = used ? used.bytes : 0;
+    const reason = count >= MAX_PHOTOS_PER_HOUSEHOLD ? "count" : "bytes";
     return json({
       error: "photo_quota_exceeded",
-      reason: "bytes",
-      limit: MAX_PHOTO_BYTES_PER_HOUSEHOLD,
-      used: bytes,
+      reason,
+      limit: reason === "count" ? MAX_PHOTOS_PER_HOUSEHOLD : MAX_PHOTO_BYTES_PER_HOUSEHOLD,
+      used: reason === "count" ? count : bytes,
     }, 413);
   }
 
-  const id = newId("ph");
-  await env.DB.prepare(
-    "INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  ).bind(id, device.household_id, device.id, kind, bytesToB64(bodyBytes), bodyBytes.length, nowMs()).run();
   // The bytes stay here until the parent fetches them: a photo must not be lost because the parent
   // phone happened to be asleep at the moment it was taken.
-  return json(
-    { ok: true, id, quota: { photos_left: MAX_PHOTOS_PER_HOUSEHOLD - count - 1, bytes_left: MAX_PHOTO_BYTES_PER_HOUSEHOLD - bytes - bodyBytes.length } },
-    201,
-  );
+  const used = await env.DB.prepare(
+    "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes FROM photos WHERE household_id = ?",
+  ).bind(device.household_id).first();
+  return json({
+    ok: true,
+    id,
+    quota: {
+      photos_left: MAX_PHOTOS_PER_HOUSEHOLD - (used ? used.photos : 0),
+      bytes_left: MAX_PHOTO_BYTES_PER_HOUSEHOLD - (used ? used.bytes : 0),
+    },
+  }, 201);
 }
 
 async function sendPhoto(env, device, url) {
@@ -757,33 +781,42 @@ async function listEvents(env, device, url) {
  */
 async function storageStats(env, device) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
-  const tables = [
-    "users", "households", "devices", "device_keys", "device_bindings", "locations", "device_status",
-    "safe_zones", "events", "commands", "photos", "pair_codes", "nonces", "rate_limits", "audit_log",
-    "retention_runs",
-  ];
+  if (!device.household_id) return json({ error: "no_household" }, 409);
+  const hh = device.household_id;
+
+  // Only this household's rows. A counter that returned account-wide totals would tell one parent
+  // how much data another family has, which is exactly what this backend must never do.
+  const perDevice = ["device_status", "safe_zones", "device_keys", "nonces", "rate_limits"];
+  const perHousehold = ["locations", "events", "commands", "photos", "pair_codes", "device_bindings", "audit_log"];
   const counts = {};
-  for (const table of tables) {
-    const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first();
+  for (const table of perHousehold) {
+    const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE household_id = ?`).bind(hh).first();
     counts[table] = row ? row.n : 0;
   }
+  for (const table of perDevice) {
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM ${table} WHERE device_id IN (SELECT id FROM devices WHERE household_id = ?)`,
+    ).bind(hh).first();
+    counts[table] = row ? row.n : 0;
+  }
+  const devices = await env.DB.prepare("SELECT COUNT(*) AS n FROM devices WHERE household_id = ?").bind(hh).first();
+  counts.devices = devices ? devices.n : 0;
+
   const mine = await env.DB.prepare(
     "SELECT COUNT(*) AS photos, COALESCE(SUM(size), 0) AS bytes, COALESCE(SUM(LENGTH(bytes_b64)), 0) AS stored " +
       "FROM photos WHERE household_id = ?",
-  ).bind(device.household_id).first();
+  ).bind(hh).first();
   return json({
+    household_id: hh,
     tables: counts,
     photos: {
-      household: {
-        count: mine ? mine.photos : 0,
-        bytes: mine ? mine.bytes : 0,
-        stored_bytes: mine ? mine.stored : 0,
-        max_count: MAX_PHOTOS_PER_HOUSEHOLD,
-        max_bytes: MAX_PHOTO_BYTES_PER_HOUSEHOLD,
-      },
-      all_households: counts.photos,
+      count: mine ? mine.photos : 0,
+      bytes: mine ? mine.bytes : 0,
+      stored_bytes: mine ? mine.stored : 0,
+      max_count: MAX_PHOTOS_PER_HOUSEHOLD,
+      max_bytes: MAX_PHOTO_BYTES_PER_HOUSEHOLD,
     },
-    note: "row counts, not database bytes: D1 does not expose a page-level size from a Worker",
+    note: "row counts for your household only; D1 does not expose a page-level size from a Worker",
   }, 200);
 }
 
