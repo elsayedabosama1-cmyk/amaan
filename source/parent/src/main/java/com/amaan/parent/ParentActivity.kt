@@ -111,11 +111,11 @@ private fun ParentHeader() {
         }
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Surface(shape = RoundedCornerShape(30.dp), color = Color(0xFF0D9865)) {
+            Surface(shape = RoundedCornerShape(30.dp), color = Color(0xFF64748B)) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("✓", color = Color.White, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(5.dp))
-                    Text("محمي", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("الحماية غير متاحة", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 11.sp)
                 }
             }
             Spacer(Modifier.weight(1f))
@@ -141,8 +141,8 @@ private fun ProtectionSummary() {
             Box(Modifier.width(2.dp).height(58.dp).background(Color(0xFF9AD8C1)))
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                Surface(color = Color(0xFFE5F7EC), shape = RoundedCornerShape(30.dp)) {
-                    Text("● بانتظار البيانات", color = Green, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
+                Surface(color = Color(0xFFF1F4F8), shape = RoundedCornerShape(30.dp)) {
+                    Text("● بانتظار البيانات", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
                 }
                 Spacer(Modifier.height(6.dp))
                 Text("حالة الحماية", color = Ink, fontWeight = FontWeight.Bold, fontSize = 20.sp)
@@ -180,7 +180,7 @@ private fun ChildCard(onClick: () -> Unit) {
                     Text("اسم الطفل", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     Text("جهاز الطفل المرتبط", color = Muted, fontSize = 12.sp)
                 }
-                Surface(color = Color(0xFFE6F7E9), shape = RoundedCornerShape(30.dp)) {
+                Surface(color = Color(0xFFF1F4F8), shape = RoundedCornerShape(30.dp)) {
                     Text("غير متاح", color = Muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
