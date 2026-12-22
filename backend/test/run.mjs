@@ -667,7 +667,8 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
   const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
   const fetchedPhoto = await putPhoto(kid, new Uint8Array([6, 6, 6]));
-  db.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").run(now, fetchedPhoto.body.id);
+  const fetchedResult = await call(v3.parent, "GET", "/v1/photo?id=" + fetchedPhoto.body.id);
+  check("retention: the parent can fetch a photo before it is eligible for cleanup", fetchedResult.status === 200, String(fetchedResult.status));
 
   await runSweep();
 
