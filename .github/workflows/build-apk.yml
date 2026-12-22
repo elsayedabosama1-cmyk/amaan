@@ -6,7 +6,7 @@ on:
     branches: [ security-fixes ]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -69,12 +69,38 @@ jobs:
             echo "::warning::No signed release APK was produced: the signing secrets are not set in this repository. The debug APK is signed with the debug key."
           fi
 
-      - name: Upload the APKs
+      # Artifacts are only a convenience copy inside CI: they count against the
+      # account's Actions storage quota, so they are kept for 3 days and never
+      # fail the build. The APK people actually download lives on the release.
+      - name: Upload the APKs as a workflow artifact (3 days)
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: amaan-apk-security-fixes
           path: |
             source/app/build/outputs/apk/debug/app-debug.apk
             source/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
+          if-no-files-found: warn
+          retention-days: 3
+
+      # Delivery path: release assets are not charged against the Actions
+      # storage quota, so the APK stays downloadable even when artifacts fail.
+      - name: Publish the APKs as release assets
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          TAG=amaan-apk-security-fixes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --target security-fixes \
+              --title "APK builds (security-fixes)" \
+              --notes "بناء تلقائي لتطبيق أمان من فرع security-fixes. الـAPK موقّع بمفتاح debug، للتجربة فقط."
+          fi
+          for f in source/app/build/outputs/apk/debug/app-debug.apk source/app/build/outputs/apk/release/app-release.apk; do
+            if [ -f "$f" ]; then
+              gh release upload "$TAG" "$f" --clobber
+            fi
+          done
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
