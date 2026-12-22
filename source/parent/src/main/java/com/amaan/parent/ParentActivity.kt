@@ -59,12 +59,16 @@ private fun ParentHomeApp() {
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            item { ProtectionSummary() }
-                            item {
-                                SectionHeading("أبناؤنا", "👨‍👩‍👧")
-                                ChildCard(onClick = { showChild = true })
+                            if (selected == "الإعدادات") {
+                                item { LegalScreen() }
+                            } else {
+                                item { ProtectionSummary() }
+                                item {
+                                    SectionHeading("أبناؤنا", "👨‍👩‍👧")
+                                    ChildCard(onClick = { showChild = true })
+                                }
+                                item { AlertsSection() }
                             }
-                            item { AlertsSection() }
                         }
                         BottomNavigation(selected = selected, onSelect = { selected = it })
                     }
@@ -257,6 +261,67 @@ private fun BottomNavigation(selected: String, onSelect: (String) -> Unit) {
                 ) {
                     Text(glyph, color = if (active) Blue else Muted, fontSize = 24.sp)
                     Text(label, color = if (active) Blue else Ink, fontSize = 10.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegalScreen() {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("الإعدادات والمعلومات", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Text("الشفافية والخصوصية جزء أساسي من أمان.", color = Muted, fontSize = 13.sp)
+        LegalCard("سياسة الخصوصية", "ما الذي يجمعه التطبيق وكيف تُستخدم البيانات؟", listOf(
+            "النسخة الحالية واجهة أولية ولا ترسل بيانات شخصية إلى خادم.",
+            "لا يوجد حاليًا ربط أجهزة أو حسابات أو تتبع موقع فعلي داخل هذه النسخة.",
+            "أي ميزة مستقبلية للموقع أو التنبيهات أو الصور تتطلب إفصاحًا واضحًا ومراجعة الأذونات والموافقة قبل تفعيلها.",
+            "لن تُستخدم البيانات للإعلانات السلوكية أو بيعها."
+        ))
+        LegalCard("شروط الاستخدام", "استخدام مسؤول وحدود الخدمة", listOf(
+            "التطبيق أداة مساعدة وليس بديلًا عن التواصل المباشر أو خدمات الطوارئ.",
+            "قد تتأخر البيانات أو تنقطع بعد إضافة الاتصال؛ لا تعتبر الحالة المعروضة ضمانًا للسلامة.",
+            "يُمنع الاستخدام للتجسس الخفي أو الوصول غير المصرح به.",
+            "يجب احترام خصوصية الطفل وحقوقه ومراعاة عمره قبل تفعيل أي ميزة."
+        ))
+        LegalCard("حقوق النشر", "© 2026 Amaan — جميع الحقوق محفوظة", listOf(
+            "الشفرة والتصميمات الأصلية وهوية أمان محفوظة لأصحاب الحقوق في المشروع.",
+            "مكونات Android وAndroidX وJetpack Compose تظل خاضعة لتراخيص أصحابها.",
+            "لا يجوز نسخ مواد المشروع أو إعادة توزيعها دون إذن، مع مراعاة تراخيص الأطراف الثالثة."
+        ))
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = Color.White,
+            shape = RoundedCornerShape(18.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Line)
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("التواصل", color = Ink, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("elsayed.app.support@gmail.com", color = Blue, fontSize = 13.sp)
+                Text("إصدار المستندات: 22 ديسمبر 2026", color = Muted, fontSize = 11.sp)
+                Text("هذه معلومات أولية للنسخة التجريبية، وتُحدّث قبل تفعيل أي معالجة فعلية للبيانات.", color = Muted, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegalCard(title: String, subtitle: String, points: List<String>) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = Color.White,
+        shape = RoundedCornerShape(20.dp),
+        shadowElevation = 2.dp,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Line)
+    ) {
+        Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Text(title, color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text(subtitle, color = Muted, fontSize = 12.sp)
+            points.forEach { point ->
+                Row(verticalAlignment = Alignment.Top) {
+                    Text("•", color = Gold, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(point, color = Ink, fontSize = 12.sp, lineHeight = 19.sp)
                 }
             }
         }
