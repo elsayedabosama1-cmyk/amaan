@@ -1,9 +1,9 @@
+# Staging Worker only. This file configures nothing else: the name, the database id and the cron
+# below all belong to the staging environment.
 name = "amaan-backend-staging"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
-# Staging only. The live relay (amaan-relay) and its database are a separate Worker with its own
-# binding; nothing here points at them.
 [[d1_databases]]
 binding = "DB"
 database_name = "amaan-backend-staging"
