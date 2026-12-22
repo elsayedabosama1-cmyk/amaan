@@ -932,9 +932,10 @@ const RETENTION_DAYS = {
   locations: 30,
   events: 90,
   photos: 7,
-  audit_log: 180,
   commands: 30,
 };
+// Audit-log retention is intentionally not automated until its separate privacy and accountability
+// period is approved. Do not add a purge window here without an explicit policy decision.
 
 /**
  * Deletes rows past their retention window, in batches small enough for D1 (a statement has 30
@@ -954,9 +955,12 @@ async function purge(env, table, keyColumn, column, cutoff, extra = "", limit = 
   return total;
 }
 
-/** Photos: a straight delete past the window. */
+/**
+ * Photos are removed after the parent has fetched them, or after seven days if not fetched.
+ * The daily sweep performs the deletion; fetched_at is set only by an authorized parent read.
+ */
 async function purgePhotos(env, cutoff) {
-  return purge(env, "photos", "id", "created_at", cutoff);
+  return purge(env, "photos", "id", "created_at", cutoff, "OR fetched_at IS NOT NULL");
 }
 
 async function runRetention(env) {
@@ -964,7 +968,6 @@ async function runRetention(env) {
   const results = [];
   results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
   results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
-  results.push(["audit_log", await purge(env, "audit_log", "id", "ts", now - RETENTION_DAYS.audit_log * DAY_MS)]);
   results.push([
     "commands",
     await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
