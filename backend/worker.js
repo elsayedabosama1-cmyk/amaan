@@ -878,10 +878,11 @@ async function deleteAccount(env, device) {
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
+  // Account deletion erases its audit history too; no household/device identifiers remain.
+  stmts.push(env.DB.prepare("DELETE FROM audit_log WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
   await deletePhotoObjects(env, householdId);
   await env.DB.batch(stmts);
-  await audit(env, householdId, device.id, "account_deleted", householdId, { devices: ids.length });
   return json({ deleted: true, devices: ids.length }, 200);
 }
 
@@ -945,7 +946,6 @@ const RETENTION_DAYS = {
   locations: 30,
   events: 90,
   photos: 7,
-  audit_log: 180,
   commands: 30,
 };
 
@@ -967,9 +967,18 @@ async function purge(env, table, keyColumn, column, cutoff, extra = "", limit = 
   return total;
 }
 
-/** Photos: a straight delete past the window. */
+/** Delete photos after retrieval or after seven days, whichever comes first. */
 async function purgePhotos(env, cutoff) {
-  return purge(env, "photos", "id", "created_at", cutoff);
+  let total = 0;
+  for (let round = 0; round < 5; round++) {
+    const res = await env.DB.prepare(
+      "DELETE FROM photos WHERE id IN (SELECT id FROM photos WHERE fetched_at IS NOT NULL OR created_at < ? LIMIT 500)",
+    ).bind(cutoff).run();
+    const n = res.meta ? res.meta.changes : 0;
+    total += n;
+    if (n < 500) break;
+  }
+  return total;
 }
 
 async function runRetention(env) {
@@ -977,7 +986,6 @@ async function runRetention(env) {
   const results = [];
   results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
   results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
-  results.push(["audit_log", await purge(env, "audit_log", "id", "ts", now - RETENTION_DAYS.audit_log * DAY_MS)]);
   results.push([
     "commands",
     await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
