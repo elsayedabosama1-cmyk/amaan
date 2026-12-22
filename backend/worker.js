@@ -307,6 +307,10 @@ async function handleRequest(request, env, ctx) {
     }
 
     if (path === "/v1/ws/child") return await childSocket(request, env);
+    if (path.startsWith("/v1/photo/") && request.method === "GET") {
+      // Old relay contract: photos are live-only there, so this path always said 410.
+      return json({ error: "photos_are_live_only", message: "photos are delivered live and never stored" }, 410);
+    }
 
     const isWrite = request.method !== "GET";
     const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
@@ -341,8 +345,21 @@ async function handleRequest(request, env, ctx) {
         return request.method === "PUT"
           ? await storePhoto(env, device, bodyBytes, request)
           : await sendPhoto(env, device, url);
-      case "/v1/command":
+      // The old relay never stored photos: it answered /v1/photo/<id> with 410 and delivered the
+      // bytes live over the parent socket. The parent app still asks this way, so the path keeps
+      // answering the way that app expects. /v1/photo?id= is the new route and is untouched.
+      case "/v1/pair/start":
+        return await pairStartCompat(env, device);
+      case "/v1/revoke":
+        return await revokeCompat(env, device, bodyBytes);
+      case "/v1/command": {
+        // Two clients, two shapes. The new one names its target; the old parent app never did,
+        // because the old relay assumed one child per household. A body without device_id is the
+        // old shape, and it keeps the old answer.
+        const parsed = parseJson(bodyBytes);
+        if (parsed && !parsed.device_id) return await commandCompat(env, device, parsed);
         return await queueCommand(env, device, bodyBytes);
+      }
       case "/v1/children":
         return await listChildren(env, device);
       case "/v1/events":
@@ -350,7 +367,7 @@ async function handleRequest(request, env, ctx) {
       case "/v1/storage":
         return await storageStats(env, device);
       case "/v1/household":
-        return await householdInfo(env, device);
+        return await householdBoth(env, device);
       case "/v1/device/revoke":
         return await revokeDevice(request, env, device, bodyBytes);
       case "/v1/device":
@@ -1046,4 +1063,128 @@ async function maybeRunRetention(env) {
   } catch (e) {
     return null;
   }
+}
+
+/* ------------------------------------------------ compat: the old relay's contract */
+/*
+ * The parent app (com.amaan.parent 1.1.x) was built against the previous relay, and its source is
+ * not available to rebuild it. So the old contract lives here, next to the new routes rather than
+ * replacing them: same authentication, same signature, old paths and old response shapes.
+ *
+ * Only the shapes the old app reads are reproduced. Anything it does not call keeps the new shape.
+ */
+
+/** The old relay answered errors as { error, message }; the new routes keep { error }. */
+function oldError(status, error, message) {
+  const body = { error };
+  if (message) body.message = message;
+  return json(body, status);
+}
+
+/** The old relay counted time in seconds; the new one counts milliseconds. */
+function toSeconds(ms) {
+  return Math.floor(ms / 1000);
+}
+
+/** The command types the old relay accepted, in its order, for its bad_type message. */
+const OLD_COMMAND_TYPES = [
+  "status",
+  "location",
+  "photo_front",
+  "photo_back",
+  "set_zone",
+  "clear_zone",
+  "help",
+  "stop_guard",
+  "unpair_rejected",
+  "protection_off_rejected",
+];
+
+/** POST /v1/pair/start — old: 201 { code, expires_at (seconds), ttl_seconds }. */
+async function pairStartCompat(env, device) {
+  if (device.role !== "parent") return oldError(403, "not_parent", "only a parent device can start pairing");
+  if (!device.household_id) return oldError(409, "not_paired", "register the parent first");
+  const now = nowMs();
+  const code = newPairCode();
+  const expiresAt = now + CODE_TTL_MS;
+  await env.DB.prepare("INSERT INTO pair_codes (code, household_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+    .bind(code, device.household_id, now, expiresAt)
+    .run();
+  await audit(env, device.household_id, device.id, "pair.code_created", null, null);
+  return json({ code, expires_at: toSeconds(expiresAt), ttl_seconds: Math.round(CODE_TTL_MS / 1000) }, 201);
+}
+
+/** POST /v1/revoke — old: 200 { revoked: <device id> }, and pending commands are cancelled. */
+async function revokeCompat(env, device, bodyBytes) {
+  const body = parseJson(bodyBytes);
+  if (!body) return oldError(400, "bad_json");
+  const targetId = String(body.device_id || device.id);
+  const target = await env.DB.prepare("SELECT id, household_id, role, revoked_at FROM devices WHERE id = ?")
+    .bind(targetId)
+    .first();
+  if (!target) return oldError(404, "unknown_device");
+  if (target.id !== device.id && (!device.household_id || target.household_id !== device.household_id)) {
+    return oldError(403, "not_same_household");
+  }
+  const now = nowMs();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, targetId),
+    // The old relay marked queued commands cancelled so the child stopped seeing them.
+    env.DB.prepare("UPDATE commands SET acked_at = ?, status = 'cancelled' WHERE device_id = ? AND acked_at IS NULL")
+      .bind(now, targetId),
+    env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(targetId),
+  ]);
+  await audit(env, device.household_id, device.id, "device_revoked", targetId, null);
+  return json({ revoked: targetId }, 200);
+}
+
+/** POST /v1/command, old shape: { type, payload } with no device id. 201 { id, status, type, payload, expires_at, pushed }. */
+async function commandCompat(env, device, body) {
+  if (device.role !== "parent") return oldError(403, "not_parent");
+  if (!device.household_id) return oldError(409, "not_paired", "start a pairing code first");
+  if (!body.type) return oldError(400, "bad_type", OLD_COMMAND_TYPES.join(", "));
+  if (!OLD_COMMAND_TYPES.includes(body.type)) return oldError(400, "bad_type", OLD_COMMAND_TYPES.join(", "));
+  const child = await env.DB.prepare(
+    "SELECT id FROM devices WHERE household_id = ? AND role = 'child' AND revoked_at IS NULL ORDER BY created_at LIMIT 1",
+  )
+    .bind(device.household_id)
+    .first();
+  if (!child) return oldError(409, "no_child", "no paired child device");
+  const payload = body.payload && typeof body.payload === "object" ? body.payload : {};
+  const now = nowMs();
+  const id = newId("cmd");
+  await env.DB.prepare(
+    "INSERT INTO commands (id, household_id, device_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+    .bind(id, device.household_id, child.id, String(body.type).slice(0, 40), JSON.stringify(payload), now)
+    .run();
+  await audit(env, device.household_id, device.id, "command.queued", body.type, null);
+  // The old relay pushed to a connected child and said whether the push landed. This backend has no
+  // cross-isolate push, so the child picks it up on its next poll (12 s) and pushed is always false.
+  return json({ id, status: "queued", type: body.type, payload, expires_at: toSeconds(now + 60 * 1000), pushed: false }, 201);
+}
+
+/** GET /v1/household — the new shape (children[]) plus the old one (devices[]) in the same answer. */
+async function householdBoth(env, device) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ household_id: null, children: [], devices: [] }, 200);
+  const rows = await env.DB.prepare(
+    "SELECT d.id, d.role, d.name, d.created_at, d.revoked_at, s.ts AS status_ts " +
+      "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id WHERE d.household_id = ? ORDER BY d.created_at",
+  )
+    .bind(device.household_id)
+    .all();
+  const all = rows.results || [];
+  const children = all
+    .filter((d) => d.role === "child" && !d.revoked_at)
+    .map((d) => ({ id: d.id, name: d.name || "جهاز" }));
+  const devices = all.map((d) => ({
+    id: d.id,
+    role: d.role,
+    name: d.name || "",
+    last_seen: d.status_ts ? Number(d.status_ts) : null,
+    paired_at: Number(d.created_at) || null,
+    revoked: Boolean(d.revoked_at),
+  }));
+  return json({ household_id: device.household_id, children, devices }, 200);
 }
