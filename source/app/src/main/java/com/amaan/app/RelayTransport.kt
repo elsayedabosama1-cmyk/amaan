@@ -46,21 +46,48 @@ class RelayTransport(private val client: RelayClient) : RemoteTransport {
         Unit
     }
 
-    override suspend fun sendPhoto(file: File, kind: String) = withContext(Dispatchers.IO) {
-        try {
-            var bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withContext
-            if (bytes.size > CameraTools.MAX_BYTES) return@withContext
-            if (client.postPhoto(bytes, kind)) return@withContext
-            // The relay may still cap photos below our ceiling. Fit its budget and try once more
-            // rather than losing the photo the parent asked for.
-            val smaller = CameraTools.recompress(file, maxEdge = 720, maxBytes = 280 * 1024)
-            if (smaller != null) {
-                bytes = runCatching { smaller.readBytes() }.getOrDefault(ByteArray(0))
-                if (bytes.isNotEmpty()) client.postPhoto(bytes, kind)
-                smaller.delete()
-            }
-        } finally {
+    override suspend fun sendPhoto(file: File, kind: String): Boolean = withContext(Dispatchers.IO) {
+        var code = payload(file, PHOTO_MAX_EDGE_PX, PHOTO_MAX_BYTES)?.let { client.postPhoto(it, kind) } ?: -1
+        if (accepted(code)) {
+            lastCode = code
             file.delete()
+            return@withContext true
         }
+        // One more attempt, smaller still, before telling the parent why it did not land.
+        val second = payload(file, SMALL_MAX_EDGE_PX, SMALL_MAX_BYTES)
+        if (second != null) code = client.postPhoto(second, kind)
+        lastCode = code
+        if (accepted(code)) {
+            file.delete()
+            return@withContext true
+        }
+        // The capture is kept, not deleted: the caller queues it and retries when the channel is back.
+        false
+    }
+
+    private fun accepted(code: Int): Boolean = code == 200 || code == 201
+
+    /** The photo as it will be uploaded: sent as-is when it already fits, re-encoded when it does not. */
+    private fun payload(file: File, maxEdge: Int, maxBytes: Int): ByteArray? {
+        if (file.length() in 1..maxBytes.toLong()) return runCatching { file.readBytes() }.getOrNull()
+        val prepared = CameraTools.recompress(file, maxEdge = maxEdge, maxBytes = maxBytes) ?: return null
+        return try {
+            runCatching { prepared.readBytes() }.getOrNull()
+        } finally {
+            prepared.delete()
+        }
+    }
+
+    companion object {
+        /** The relay's own budget for a photo: 720 px on the long edge and under 280 KB. */
+        const val PHOTO_MAX_EDGE_PX = 720
+        const val PHOTO_MAX_BYTES = 280 * 1024
+        const val SMALL_MAX_EDGE_PX = 640
+        const val SMALL_MAX_BYTES = 180 * 1024
+
+        /** The status the last upload ended with, so the phone can say why it failed. */
+        @Volatile
+        var lastCode: Int = 0
+            private set
     }
 }
