@@ -3,12 +3,18 @@ on:
   workflow_dispatch:
   push:
     branches: [ "feature/parent-home-ui" ]
+    paths:
+      - "source/**"
+      - ".github/workflows/parent-android.yml"
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: source
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -30,6 +36,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: amaan-parent-debug
-          path: parent/build/outputs/apk/debug/parent-debug.apk
+          path: source/parent/build/outputs/apk/debug/parent-debug.apk
           if-no-files-found: error
           retention-days: 14
