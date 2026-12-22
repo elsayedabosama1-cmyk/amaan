@@ -70,7 +70,7 @@ private fun ParentHomeApp() {
                                         SectionHeading("أبناؤنا", "👨‍👩‍👧")
                                         ChildCard(onClick = { showChild = true })
                                     }
-                                    item { AlertsSection() }
+                                    item { AlertsSection(onViewAll = { selected = "التنبيهات" }) }
                                 }
                             }
                         }
@@ -207,7 +207,7 @@ private fun ChildMetric(icon: String, title: String, value: String, modifier: Mo
 }
 
 @Composable
-private fun AlertsSection() {
+private fun AlertsSection(onViewAll: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 3.dp,
@@ -216,7 +216,7 @@ private fun AlertsSection() {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("آخر التنبيهات", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Text("عرض الكل  ←", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("عرض الكل  ←", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onViewAll))
             }
             Spacer(Modifier.height(10.dp))
             AlertRow("i", "لا توجد بيانات تنبيهات بعد", "سيظهر هنا آخر تنبيه بعد ربط مصدر البيانات", Color(0xFFEAF3FF), Blue)
