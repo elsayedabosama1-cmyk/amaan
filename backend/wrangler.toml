@@ -1,5 +1,6 @@
-# Staging Worker only. This file configures nothing else: the name, the database id and the cron
-# below all belong to the staging environment.
+# Staging Worker only. This file configures nothing else: the account, the name, the database and
+# the cron below all belong to the staging environment.
+account_id = "e4f656a59c1a3a202978a47f955b15b4"
 name = "amaan-backend-staging"
 main = "worker.js"
 compatibility_date = "2026-12-01"
