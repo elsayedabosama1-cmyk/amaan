@@ -433,6 +433,7 @@ check("photos: a child device cannot fetch photos", childFetch.status === 403, S
     commands: rowsOf("SELECT id FROM commands WHERE household_id = ?", hh.householdId).length,
     photos: rowsOf("SELECT id FROM photos WHERE household_id = ?", hh.householdId).length,
     pair_codes: rowsOf("SELECT code FROM pair_codes WHERE household_id = ?", hh.householdId).length,
+    audit_log: rowsOf("SELECT id FROM audit_log WHERE household_id = ?", hh.householdId).length,
     nonces: rowsOf("SELECT nonce FROM nonces WHERE device_id = ? OR device_id = ?", hh.parent.id, kid.id).length,
     rate_limits: rowsOf("SELECT device_id FROM rate_limits WHERE device_id = ? OR device_id = ?", hh.parent.id, kid.id).length,
   };
@@ -666,17 +667,19 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const oldPhoto = await putPhoto(kid, new Uint8Array([7, 7, 7]));
   db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
   const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
+  const fetchedPhoto = await putPhoto(kid, new Uint8Array([6, 6, 6]));
+  db.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").run(now - 1, fetchedPhoto.body.id);
 
   await runSweep();
 
   check("retention: a 31-day-old location is deleted", rowsOf("SELECT id FROM locations WHERE id = 'loc-old'").length === 0, "loc-old");
   check("retention: a 3-day-old location is kept", rowsOf("SELECT id FROM locations WHERE id = 'loc-new'").length === 1, "loc-new");
   check("retention: a 91-day-old event is deleted and a 5-day-old one kept", rowsOf("SELECT id FROM events WHERE id = 'ev-old'").length === 0 && rowsOf("SELECT id FROM events WHERE id = 'ev-new'").length === 1, "events");
-  check("retention: a 181-day-old audit row is deleted and a 100-day-old one kept", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 0 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
+  check("retention: audit rows remain for active accounts until account deletion", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 1 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
-  check("retention: an 8-day-old photo is deleted and a fresh one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
-  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
+  check("retention: old and fetched photos are deleted, while a fresh un-fetched photo is kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", fetchedPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
+  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 5, "runs");
 }
 
 // ---------------------------------------------------------------- 24. photo quotas and the storage counter
@@ -812,7 +815,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const res = await requestAndSweep();
   check(
     "lazy: a request with no previous sweep runs it, and the response is still a healthy 200",
-    res.status === 200 && sweepRows() === 6 && markerRows() === 1,
+    res.status === 200 && sweepRows() === 5 && markerRows() === 1,
     `status=${res.status} runs=${sweepRows()} markers=${markerRows()}`,
   );
 
@@ -832,7 +835,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await requestAndSweep();
   check(
     "lazy: once 24h have passed, the next request sweeps again",
-    sweepRows() === afterFirst + 6,
+    sweepRows() === afterFirst + 5,
     `runs=${sweepRows()} expected=${afterFirst + 6}`,
   );
 
