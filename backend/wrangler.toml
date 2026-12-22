@@ -9,11 +9,6 @@ binding = "DB"
 database_name = "amaan-backend-staging"
 database_id = "18fe14a8-d388-4e9f-a22d-c2424f1496c8"
 
-# Photo bytes live here; D1 keeps the key, the owner and the dates.
-[[r2_buckets]]
-binding = "PHOTOS"
-bucket_name = "amaan-photos-staging"
-
 # The retention sweep: 03:00 UTC daily.
 [triggers]
 crons = ["0 3 * * *"]
