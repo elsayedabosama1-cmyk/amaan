@@ -61,7 +61,7 @@ private fun ParentHomeApp() {
                         ) {
                             when (selected) {
                                 "الإعدادات" -> item { LegalScreen() }
-                                "الأبناء" -> item { ChildrenScreen(onOpenChild = { showChild = true }) }
+                                "الأبناء" -> item { ChildrenScreen() }
                                 "الخريطة" -> item { MapScreen() }
                                 "التنبيهات" -> item { AlertsScreen() }
                                 else -> {
@@ -175,7 +175,7 @@ private fun ChildCard(onClick: () -> Unit) {
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text("اسم الطفل", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("جهاز الطفل المرتبط", color = Muted, fontSize = 12.sp)
+                    Text("لا توجد بيانات مرتبطة", color = Muted, fontSize = 12.sp)
                 }
                 Surface(color = Color(0xFFF1F4F8), shape = RoundedCornerShape(30.dp)) {
                     Text("غير متاح", color = Muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -263,7 +263,7 @@ private fun BottomNavigation(selected: String, onSelect: (String) -> Unit) {
 }
 
 @Composable
-private fun ChildrenScreen(onOpenChild: () -> Unit) {
+private fun ChildrenScreen() {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("الأبناء", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
         Surface(
