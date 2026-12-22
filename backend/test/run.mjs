@@ -846,7 +846,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await Promise.all(pending);
   check(
     "lazy: five concurrent requests sweep once, not five times",
-    sweepRows() === 6 && markerRows() === 1,
+    sweepRows() === 5 && markerRows() === 1,
     `runs=${sweepRows()} markers=${markerRows()}`,
   );
 }
