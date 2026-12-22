@@ -22,8 +22,17 @@ class Stmt {
   all() { return { results: db.prepare(this.sql).all(...this.args) }; }
   run() { const r = db.prepare(this.sql).run(...this.args); return { meta: { changes: r.changes } }; }
 }
+// A stand-in for the R2 bucket: the bytes live here, D1 only keeps the key.
+const objects = new Map();
+const PHOTOS = {
+  async put(key, bytes) { objects.set(key, bytes); return { key }; },
+  async get(key) { const v = objects.get(key); return v ? { body: v, httpMetadata: { contentType: "image/jpeg" } } : null; },
+  async delete(key) { objects.delete(key); return true; },
+};
+
 // D1 runs a batch inside one transaction; so does the shim, so a failed statement rolls the rest back.
 const env = {
+  PHOTOS,
   DB: {
     prepare: (sql) => new Stmt(sql),
     batch(stmts) {
@@ -527,6 +536,196 @@ check("photos: a child device cannot fetch photos", childFetch.status === 403, S
     headers: { "x-amaan-device": revParent.id, "x-amaan-ts": String(ts2), "x-amaan-nonce": nonce2, "x-amaan-sig": junk },
   }), env, {});
   check("signature: bytes that only look like DER are refused", res2.status === 401, String(res2.status));
+}
+
+/* ============================================================================
+ * v2: canonical query, unbind vs delete, retention sweep, photos in R2.
+ * ========================================================================== */
+
+
+/** Runs the cron handler and waits for the work it hands to ctx.waitUntil. */
+async function runSweep() {
+  await new Promise((resolve, reject) => {
+    worker.scheduled({ cron: "0 3 * * *" }, env, {
+      waitUntil: (p) => Promise.resolve(p).then(resolve, reject),
+    });
+  });
+}
+
+async function callRaw(dev, method, urlPath, signedPath, body) {
+  const bytes = body === undefined ? new Uint8Array(0) : enc.encode(JSON.stringify(body));
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const message = `${method}\n${signedPath}\n${await sha256Hex(bytes)}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.kp.privateKey, enc.encode(message)));
+  const headers = { "x-amaan-device": dev.id, "x-amaan-ts": String(ts), "x-amaan-nonce": nonce, "x-amaan-sig": sig };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await worker.fetch(new Request("https://relay.test" + urlPath, { method, headers, body: body === undefined ? undefined : bytes }), env, {});
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch (e) { parsed = text; }
+  return { status: res.status, body: parsed };
+}
+
+// ---------------------------------------------------------------- 21. the canonical query form
+{
+  const v2 = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل v2", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: v2.code });
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?since=0&limit=50", "/v1/events?limit=50&since=0");
+  check("query: keys are sorted before signing, so any wire order is accepted", r.status === 200, String(r.status));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?since=0&limit=50", "/v1/events?since=0&limit=50");
+  check("query: an unsorted signed string is refused", r.status === 401 && r.body.error === "bad_signature", JSON.stringify(r.body));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?x=a%20b", "/v1/events?x=a%20b");
+  check("query: a space is signed as %20", r.status === 200, String(r.status));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?x=a+b", "/v1/events?x=a+b");
+  check("query: the form-encoded + is not the same string", r.status === 401, String(r.status));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?since=", "/v1/events?since=");
+  check("query: an empty value is refused", r.status === 400 && r.body.error === "empty_query_value", JSON.stringify(r.body));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?since=1&since=2", "/v1/events?since=1&since=2");
+  check("query: a repeated key is refused", r.status === 400 && r.body.error === "duplicate_query_key", JSON.stringify(r.body));
+
+  r = await callRaw(v2.parent, "GET", "/v1/events?=1", "/v1/events?=1");
+  check("query: an empty key is refused", r.status === 400 && r.body.error === "empty_query_key", JSON.stringify(r.body));
+
+  const many = Array.from({ length: 11 }, (_, i) => `k${i}=1`).join("&");
+  r = await callRaw(v2.parent, "GET", `/v1/events?${many}`, `/v1/events?${many}`);
+  check("query: more than ten pairs is refused", r.status === 400 && r.body.error === "too_many_query_pairs", JSON.stringify(r.body));
+
+  r = await call(v2.parent, "GET", "/v1/events?since=0");
+  check("query: a plain one-pair query still works", r.status === 200, String(r.status));
+}
+
+// ---------------------------------------------------------------- 22. unbind vs delete a device
+{
+  const v2 = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحذف v2", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: v2.code });
+  await call(kid, "POST", "/v1/event", { type: "location", lat: 30.0, lon: 31.0, ts: Date.now() });
+  await putPhoto(kid, new Uint8Array([9, 9, 9, 9]));
+  const locationsBefore = rowsOf("SELECT id FROM locations WHERE device_id = ?", kid.id).length;
+  const photosBefore = rowsOf("SELECT id FROM photos WHERE device_id = ?", kid.id).length;
+
+  r = await call(v2.parent, "POST", "/v1/device/revoke", { device_id: kid.id });
+  check("unbind: succeeds", r.status === 200 && r.body.revoked === true, JSON.stringify(r.body));
+  const auditRows = rowsOf("SELECT action, target FROM audit_log WHERE household_id = ? AND action = 'device_revoked'", v2.householdId);
+  check("unbind: is written to the audit log", auditRows.length === 1 && auditRows[0].target === kid.id, JSON.stringify(auditRows));
+  const evRows = rowsOf("SELECT id FROM events WHERE household_id = ? AND type = 'device_revoked'", v2.householdId);
+  check("unbind: is written to the household events", evRows.length === 1, String(evRows.length));
+  const bindingRow = rowsOf("SELECT revoked_at FROM device_bindings WHERE device_id = ?", kid.id)[0];
+  check("unbind: the binding is marked revoked, not deleted", bindingRow && bindingRow.revoked_at, JSON.stringify(bindingRow));
+  const stillThere = rowsOf("SELECT id FROM locations WHERE device_id = ?", kid.id).length;
+  check("unbind: the device's own data is kept", stillThere === locationsBefore, `${stillThere}/${locationsBefore}`);
+  check("unbind: the device's photos are kept", rowsOf("SELECT id FROM photos WHERE device_id = ?", kid.id).length === photosBefore, "photos");
+
+  // A sibling device in the same household must be untouched by all of this.
+  const sibling = await device();
+  await call(sibling, "POST", "/v1/register", { role: "child", name: "جهاز تاني", pubkey: sibling.pubkey });
+
+  const objectKeysBefore = [...objects.keys()].filter((k) => k.includes(kid.id)).length;
+  r = await call(v2.parent, "DELETE", "/v1/device", { device_id: kid.id });
+  check("delete: the device's data is erased", r.status === 200 && r.body.deleted === true, JSON.stringify(r.body));
+  const left = {
+    device: rowsOf("SELECT id FROM devices WHERE id = ?", kid.id).length,
+    keys: rowsOf("SELECT device_id FROM device_keys WHERE device_id = ?", kid.id).length,
+    locations: rowsOf("SELECT id FROM locations WHERE device_id = ?", kid.id).length,
+    photos: rowsOf("SELECT id FROM photos WHERE device_id = ?", kid.id).length,
+    commands: rowsOf("SELECT id FROM commands WHERE device_id = ?", kid.id).length,
+    bindings: rowsOf("SELECT id FROM device_bindings WHERE device_id = ?", kid.id).length,
+  };
+  check("delete: every row of that device is gone", Object.values(left).every((n) => n === 0), JSON.stringify(left));
+  check("delete: its R2 objects are gone", [...objects.keys()].filter((k) => k.includes(kid.id)).length === 0, `${objectKeysBefore} before`);
+  check("delete: the household and the sibling survive", rowsOf("SELECT id FROM households WHERE id = ?", v2.householdId).length === 1 && rowsOf("SELECT id FROM devices WHERE id = ?", sibling.id).length === 1, "household");
+  check("delete: is written to the audit log", rowsOf("SELECT id FROM audit_log WHERE household_id = ? AND action = 'device_deleted'", v2.householdId).length === 1, "audit");
+  r = await call(hh2.parent, "DELETE", "/v1/device", { device_id: sibling.id });
+  check("delete: another household cannot delete this device", r.status === 403, String(r.status));
+}
+
+// ---------------------------------------------------------------- 23. the retention sweep deletes for real
+{
+  const v3 = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الاحتفاظ", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: v3.code });
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+
+  db.prepare("INSERT INTO locations (id, device_id, household_id, lat, lon, accuracy, ts) VALUES (?, ?, ?, ?, ?, ?, ?)").run("loc-old", kid.id, v3.householdId, 30, 31, 5, now - 31 * DAY);
+  db.prepare("INSERT INTO locations (id, device_id, household_id, lat, lon, accuracy, ts) VALUES (?, ?, ?, ?, ?, ?, ?)").run("loc-new", kid.id, v3.householdId, 30, 31, 5, now - 3 * DAY);
+  db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-old", v3.householdId, kid.id, "status", now - 91 * DAY);
+  db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-new", v3.householdId, kid.id, "status", now - 5 * DAY);
+  db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-old", v3.householdId, v3.parent.id, "register", kid.id, now - 181 * DAY);
+  db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-new", v3.householdId, v3.parent.id, "register", kid.id, now - 100 * DAY);
+  db.prepare("INSERT INTO commands (id, household_id, device_id, type, created_at, acked_at) VALUES (?, ?, ?, ?, ?, ?)").run("cmd-old-acked", v3.householdId, kid.id, "photo_back", now - 40 * DAY, now - 39 * DAY);
+  db.prepare("INSERT INTO commands (id, household_id, device_id, type, created_at, acked_at) VALUES (?, ?, ?, ?, ?, ?)").run("cmd-old-open", v3.householdId, kid.id, "photo_back", now - 40 * DAY, null);
+  db.prepare("INSERT INTO pair_codes (code, household_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run("EXPIRED1", v3.householdId, now - 60 * 60 * 1000, now - 30 * 60 * 1000);
+  db.prepare("INSERT INTO pair_codes (code, household_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run("VALIDCD1", v3.householdId, now, now + 5 * 60 * 1000);
+
+  const oldPhoto = await putPhoto(kid, new Uint8Array([7, 7, 7]));
+  db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
+  const oldKey = rowsOf("SELECT r2_key FROM photos WHERE id = ?", oldPhoto.body.id)[0].r2_key;
+  const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
+
+  await runSweep();
+
+  check("retention: a 31-day-old location is deleted", rowsOf("SELECT id FROM locations WHERE id = 'loc-old'").length === 0, "loc-old");
+  check("retention: a 3-day-old location is kept", rowsOf("SELECT id FROM locations WHERE id = 'loc-new'").length === 1, "loc-new");
+  check("retention: a 91-day-old event is deleted and a 5-day-old one kept", rowsOf("SELECT id FROM events WHERE id = 'ev-old'").length === 0 && rowsOf("SELECT id FROM events WHERE id = 'ev-new'").length === 1, "events");
+  check("retention: a 181-day-old audit row is deleted and a 100-day-old one kept", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 0 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
+  check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
+  check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
+  check("retention: an 8-day-old photo loses its row and its object", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && !objects.has(oldKey) && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
+  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
+}
+
+// ---------------------------------------------------------------- 24. photos live in R2
+{
+  const v4 = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل R2", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: v4.code });
+
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 1, 2, 3, 4, 5]);
+  const up = await putPhoto(kid, bytes, "back");
+  const row = rowsOf("SELECT r2_key, size, content_type FROM photos WHERE id = ?", up.body.id)[0];
+  check("r2: the row keeps the key and the owner, not the bytes", row && row.r2_key === `h/${v4.householdId}/d/${kid.id}/${up.body.id}` && row.size === bytes.length, JSON.stringify(row));
+  check("r2: the object is in the bucket", objects.has(row.r2_key), "object");
+
+  const fetched = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + up.body.id, {
+    headers: await signedHeaders(v4.parent, "GET", "/v1/photo?id=" + up.body.id, new Uint8Array(0)),
+  }), env, {});
+  const got = new Uint8Array(await fetched.arrayBuffer());
+  check("r2: the parent gets the exact bytes back", fetched.status === 200 && got.length === bytes.length && got.every((b, i) => b === bytes[i]), `${fetched.status}/${got.length}`);
+
+  const strangerFetch = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + up.body.id, {
+    headers: await signedHeaders(hh2.parent, "GET", "/v1/photo?id=" + up.body.id, new Uint8Array(0)),
+  }), env, {});
+  check("r2: another household cannot read it", strangerFetch.status === 403, String(strangerFetch.status));
+
+  // Age the photo past its window so the sweep tries to delete it while R2 is "down".
+  db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(Date.now() - 8 * 24 * 60 * 60 * 1000, up.body.id);
+  const savedDelete = PHOTOS.delete;
+  PHOTOS.delete = async () => { throw new Error("r2 down"); };
+  await runSweep();
+  PHOTOS.delete = savedDelete;
+  const keptRow = rowsOf("SELECT deleted_at FROM photos WHERE id = ?", up.body.id)[0];
+  check("r2: a failed object delete keeps the row marked for a retry", keptRow && keptRow.deleted_at, JSON.stringify(keptRow));
+
+  const noR2 = { DB: env.DB };
+  const res = await worker.fetch(new Request("https://relay.test/v1/photo", {
+    method: "PUT",
+    headers: { "x-amaan-device": kid.id, "x-amaan-ts": String(Math.floor(Date.now() / 1000)), "x-amaan-nonce": b64u(crypto.getRandomValues(new Uint8Array(12))), "x-amaan-sig": "x" },
+    body: bytes,
+  }), noR2, {});
+  check("r2: a worker without the bucket binding refuses photos instead of losing them", res.status >= 400, String(res.status));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
