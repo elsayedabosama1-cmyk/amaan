@@ -24,7 +24,7 @@ object PhotoRetry {
     fun keep(ctx: Context, file: File, kind: String) {
         if (!file.exists()) return
         synchronized(lock) {
-            val entries = read(ctx).filterNot { it.first == file.absolutePath }
+            val entries = read(ctx).filterNot { it.first == file.absolutePath }.toMutableList()
             entries.add(file.absolutePath to kind)
             while (entries.size > MAX) {
                 val dropped = entries.removeAt(0)
