@@ -44,8 +44,12 @@ class Settings(ctx: Context) {
      */
     var photoRequestsAllowed: Boolean get() = sp.getBoolean("photo_requests", false); set(v) { sp.edit().putBoolean("photo_requests", v).apply() }
 
-    /** The phone's own switch for the live camera stream; off means no stream, whatever the parent asks. */
-    var streamAllowed: Boolean get() = sp.getBoolean("stream_allowed", true); set(v) { sp.edit().putBoolean("stream_allowed", v).apply() }
+    /**
+     * The phone's own switch for the live camera stream; off means no stream, whatever the parent asks.
+     * It starts off, exactly like photo requests: a stream is a run of photos, so it needs the same
+     * explicit decision on this phone before anything is captured.
+     */
+    var streamAllowed: Boolean get() = sp.getBoolean("stream_allowed", false); set(v) { sp.edit().putBoolean("stream_allowed", v).apply() }
 
     // --- command bookkeeping ---
 
