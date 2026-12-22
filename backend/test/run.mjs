@@ -22,17 +22,8 @@ class Stmt {
   all() { return { results: db.prepare(this.sql).all(...this.args) }; }
   run() { const r = db.prepare(this.sql).run(...this.args); return { meta: { changes: r.changes } }; }
 }
-// A stand-in for the R2 bucket: the bytes live here, D1 only keeps the key.
-const objects = new Map();
-const PHOTOS = {
-  async put(key, bytes) { objects.set(key, bytes); return { key }; },
-  async get(key) { const v = objects.get(key); return v ? { body: v, httpMetadata: { contentType: "image/jpeg" } } : null; },
-  async delete(key) { objects.delete(key); return true; },
-};
-
 // D1 runs a batch inside one transaction; so does the shim, so a failed statement rolls the rest back.
 const env = {
-  PHOTOS,
   DB: {
     prepare: (sql) => new Stmt(sql),
     batch(stmts) {
@@ -630,7 +621,6 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const sibling = await device();
   await call(sibling, "POST", "/v1/register", { role: "child", name: "جهاز تاني", pubkey: sibling.pubkey });
 
-  const objectKeysBefore = [...objects.keys()].filter((k) => k.includes(kid.id)).length;
   r = await call(v2.parent, "DELETE", "/v1/device", { device_id: kid.id });
   check("delete: the device's data is erased", r.status === 200 && r.body.deleted === true, JSON.stringify(r.body));
   const left = {
@@ -642,7 +632,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
     bindings: rowsOf("SELECT id FROM device_bindings WHERE device_id = ?", kid.id).length,
   };
   check("delete: every row of that device is gone", Object.values(left).every((n) => n === 0), JSON.stringify(left));
-  check("delete: its R2 objects are gone", [...objects.keys()].filter((k) => k.includes(kid.id)).length === 0, `${objectKeysBefore} before`);
+  check("delete: its photo rows are gone with the rest", rowsOf("SELECT id FROM photos WHERE device_id = ?", kid.id).length === 0, "photos");
   check("delete: the household and the sibling survive", rowsOf("SELECT id FROM households WHERE id = ?", v2.householdId).length === 1 && rowsOf("SELECT id FROM devices WHERE id = ?", sibling.id).length === 1, "household");
   check("delete: is written to the audit log", rowsOf("SELECT id FROM audit_log WHERE household_id = ? AND action = 'device_deleted'", v2.householdId).length === 1, "audit");
   r = await call(hh2.parent, "DELETE", "/v1/device", { device_id: sibling.id });
@@ -671,7 +661,6 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
 
   const oldPhoto = await putPhoto(kid, new Uint8Array([7, 7, 7]));
   db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(now - 8 * DAY, oldPhoto.body.id);
-  const oldKey = rowsOf("SELECT r2_key FROM photos WHERE id = ?", oldPhoto.body.id)[0].r2_key;
   const freshPhoto = await putPhoto(kid, new Uint8Array([8, 8, 8]));
 
   await runSweep();
@@ -682,50 +671,58 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("retention: a 181-day-old audit row is deleted and a 100-day-old one kept", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 0 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
-  check("retention: an 8-day-old photo loses its row and its object", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && !objects.has(oldKey) && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
+  check("retention: an 8-day-old photo is deleted and a fresh one kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
   check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
 }
 
-// ---------------------------------------------------------------- 24. photos live in R2
+// ---------------------------------------------------------------- 24. photo quotas and the storage counter
 {
   const v4 = await household();
   const kid = await device();
-  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل R2", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحصة", pubkey: kid.pubkey });
   await call(kid, "POST", "/v1/pair/claim", { code: v4.code });
 
   const bytes = new Uint8Array([0xff, 0xd8, 0xff, 1, 2, 3, 4, 5]);
   const up = await putPhoto(kid, bytes, "back");
-  const row = rowsOf("SELECT r2_key, size, content_type FROM photos WHERE id = ?", up.body.id)[0];
-  check("r2: the row keeps the key and the owner, not the bytes", row && row.r2_key === `h/${v4.householdId}/d/${kid.id}/${up.body.id}` && row.size === bytes.length, JSON.stringify(row));
-  check("r2: the object is in the bucket", objects.has(row.r2_key), "object");
+  const row = rowsOf("SELECT bytes_b64, size FROM photos WHERE id = ?", up.body.id)[0];
+  check("photos: the row carries the bytes and the raw size", row && row.bytes_b64.length > 0 && row.size === bytes.length, JSON.stringify({ size: row && row.size }));
+  check("photos: the upload answers with what is left of the quota", up.body.quota && typeof up.body.quota.photos_left === "number", JSON.stringify(up.body.quota));
 
   const fetched = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + up.body.id, {
     headers: await signedHeaders(v4.parent, "GET", "/v1/photo?id=" + up.body.id, new Uint8Array(0)),
   }), env, {});
   const got = new Uint8Array(await fetched.arrayBuffer());
-  check("r2: the parent gets the exact bytes back", fetched.status === 200 && got.length === bytes.length && got.every((b, i) => b === bytes[i]), `${fetched.status}/${got.length}`);
+  check("photos: the parent gets the exact bytes back", fetched.status === 200 && got.length === bytes.length && got.every((b, i) => b === bytes[i]), `${fetched.status}/${got.length}`);
 
   const strangerFetch = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + up.body.id, {
     headers: await signedHeaders(hh2.parent, "GET", "/v1/photo?id=" + up.body.id, new Uint8Array(0)),
   }), env, {});
-  check("r2: another household cannot read it", strangerFetch.status === 403, String(strangerFetch.status));
+  check("photos: another household cannot read it", strangerFetch.status === 403, String(strangerFetch.status));
 
-  // Age the photo past its window so the sweep tries to delete it while R2 is "down".
-  db.prepare("UPDATE photos SET created_at = ? WHERE id = ?").run(Date.now() - 8 * 24 * 60 * 60 * 1000, up.body.id);
-  const savedDelete = PHOTOS.delete;
-  PHOTOS.delete = async () => { throw new Error("r2 down"); };
-  await runSweep();
-  PHOTOS.delete = savedDelete;
-  const keptRow = rowsOf("SELECT deleted_at FROM photos WHERE id = ?", up.body.id)[0];
-  check("r2: a failed object delete keeps the row marked for a retry", keptRow && keptRow.deleted_at, JSON.stringify(keptRow));
+  // Count ceiling: fill the household to the limit, then one more must be refused by name.
+  const now = Date.now();
+  const room = 60 - rowsOf("SELECT id FROM photos WHERE household_id = ?", v4.householdId).length;
+  for (let i = 0; i < room; i++) {
+    db.prepare("INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(`fill-${i}`, v4.householdId, kid.id, "back", "AAAA", 4, now);
+  }
+  r = await putPhoto(kid, bytes);
+  check("quota: the 61st photo in a household is refused by count", r.status === 413 && r.body.error === "photo_quota_exceeded" && r.body.reason === "count", JSON.stringify(r.body));
 
-  const noR2 = { DB: env.DB };
-  const res = await worker.fetch(new Request("https://relay.test/v1/photo", {
-    method: "PUT",
-    headers: { "x-amaan-device": kid.id, "x-amaan-ts": String(Math.floor(Date.now() / 1000)), "x-amaan-nonce": b64u(crypto.getRandomValues(new Uint8Array(12))), "x-amaan-sig": "x" },
-    body: bytes,
-  }), noR2, {});
-  check("r2: a worker without the bucket binding refuses photos instead of losing them", res.status >= 400, String(res.status));
+  // Byte ceiling: a fresh household whose photos already fill the byte budget.
+  const v5 = await household();
+  const kid5 = await device();
+  await call(kid5, "POST", "/v1/register", { role: "child", name: "طفل الحجم", pubkey: kid5.pubkey });
+  await call(kid5, "POST", "/v1/pair/claim", { code: v5.code });
+  db.prepare("INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run("big-1", v5.householdId, kid5.id, "back", "AAAA", 16 * 1024 * 1024 - 2, now);
+  r = await putPhoto(kid5, new Uint8Array(16));
+  check("quota: a photo that would pass the byte budget is refused by size", r.status === 413 && r.body.reason === "bytes", JSON.stringify(r.body));
+
+  r = await call(v5.parent, "GET", "/v1/storage");
+  check("storage: the parent gets per-table counts and its own photo usage", r.status === 200 && typeof r.body.tables.photos === "number" && r.body.photos.household.max_count === 60, JSON.stringify(r.body.photos));
+  r = await call(kid5, "GET", "/v1/storage");
+  check("storage: a child cannot read the counter", r.status === 403, String(r.status));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
