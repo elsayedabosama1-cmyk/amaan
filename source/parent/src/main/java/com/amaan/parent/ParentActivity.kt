@@ -92,16 +92,15 @@ private fun ParentHeader() {
             .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(54.dp).clip(CircleShape).background(Color.White.copy(alpha = .12f)).border(1.dp, Gold, CircleShape), contentAlignment = Alignment.Center) {
-                Text("أ", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text("أمان", color = Color.White, fontSize = 31.sp, fontWeight = FontWeight.Bold)
-                Text("Amaan  •  معًا لأمان أكبر", color = Color(0xFFD9E8FA), fontSize = 11.sp)
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(46.dp).clip(CircleShape).background(Color.White.copy(alpha = .12f)).border(1.dp, Gold, CircleShape), contentAlignment = Alignment.Center) {
+                    Text("أ", color = Color.White, fontSize = 29.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(9.dp))
+                Text("أمان", color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Bold)
             }
             Box(Modifier.size(42.dp).clip(CircleShape).background(Color.White.copy(alpha = .14f)), contentAlignment = Alignment.Center) {
-                Text("♢", color = Color.White, fontSize = 24.sp)
+                Text("♧", color = Color.White, fontSize = 22.sp)
             }
             Spacer(Modifier.width(10.dp))
             Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFFDAE9F9)), contentAlignment = Alignment.Center) {
@@ -112,7 +111,7 @@ private fun ParentHeader() {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(shape = RoundedCornerShape(30.dp), color = Color(0xFF64748B)) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("✓", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("●", color = Gold, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(5.dp))
                     Text("الحماية غير متاحة", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 11.sp)
                 }
