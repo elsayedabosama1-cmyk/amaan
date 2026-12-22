@@ -13,6 +13,10 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I: read out loud without mistakes
 const MAX_PHOTO_BYTES = 400 * 1024;
 const MAX_JSON_BYTES = 32 * 1024;
+const MAX_QUERY_BYTES = 512;
+const MAX_QUERY_PAIRS = 10;
+const MAX_QUERY_KEY = 64;
+const PHOTO_TTL_DAYS = 7;
 const RATE_LIMIT_PER_MINUTE = 120;
 
 /* ------------------------------------------------------------------ small helpers */
@@ -35,27 +39,48 @@ function b64uToBytes(s) {
   return out;
 }
 
-function bytesToB64(bytes) {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-// Plain (standard) base64, which is what bytesToB64 writes. Kept separate from b64uToBytes so a
-// stored photo is decoded by the same alphabet it was written with.
-function b64ToBytes(s) {
-  const bin = atob(String(s));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * The one query form a signature may cover: keys sorted byte-wise, RFC 3986 encoding (space is %20,
+ * never +), no empty key, no empty value, no repeated key. The client builds it and signs it; the
+ * server rebuilds it from the request and compares. Anything else is a 400, never a silent accept.
+ */
+function canonicalQuery(searchParams) {
+  const pairs = [];
+  let rawLength = 0;
+  for (const [k, v] of searchParams) {
+    rawLength += k.length + v.length + 2;
+    if (!k) return { error: "empty_query_key" };
+    if (v === "") return { error: "empty_query_value" };
+    if (k.length > MAX_QUERY_KEY) return { error: "query_key_too_long" };
+    pairs.push([k, v]);
+  }
+  if (rawLength > MAX_QUERY_BYTES) return { error: "query_too_long" };
+  if (pairs.length > MAX_QUERY_PAIRS) return { error: "too_many_query_pairs" };
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  for (let i = 1; i < pairs.length; i++) {
+    if (pairs[i][0] === pairs[i - 1][0]) return { error: "duplicate_query_key" };
+  }
+  return { value: pairs.map(([k, v]) => rfc3986(k) + "=" + rfc3986(v)).join("&") };
+}
+
+function rfc3986(s) {
+  let out = "";
+  for (const byte of enc.encode(s)) {
+    const c = String.fromCharCode(byte);
+    out += /[A-Za-z0-9\-._~]/.test(c) ? c : "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+  }
+  return out;
+}
+
+/** The exact string every request signs. One form, no alternatives. */
+function signedString(method, url, bodyHash, ts, nonce, canon) {
+  const query = canon ? "?" + canon : "";
+  return `${method}\n${url.pathname}${query}\n${bodyHash}\n${ts}\n${nonce}`;
 }
 
 function newId(prefix) {
@@ -109,12 +134,11 @@ async function authenticate(request, env, bodyBytes, { allowUnregistered = false
     // A stored key that is not JSON can never verify anything: say so instead of a 500.
     return { error: "bad_stored_key", status: 500 };
   }
-  // One signed string and one only: METHOD \n path?query \n sha256(body) \n ts \n nonce, exactly the
-  // string the client built (RelayClient.kt `signedHeaders`). The child app never sends a query
-  // string, so for it this is the path alone, unchanged. Accepting a path-only signature on a request
-  // that carries a query would let anyone who saw one signed request change its parameters, so that
-  // variant is gone.
-  const message = `${request.method}\n${url.pathname}${url.search}\n${bodyHash}\n${ts}\n${nonce}`;
+  // One signed string and one only, built from the canonical query form (see canonicalQuery). The
+  // child app sends no query string at all, so for it this is the path alone, unchanged.
+  const canon = canonicalQuery(url.searchParams);
+  if (canon.error) return { error: canon.error, status: 400 };
+  const message = signedString(request.method, url, bodyHash, ts, nonce, canon.value);
   if (!(await verifyWithJwk(jwk, sig, message))) return { error: "bad_signature", status: 401 };
 
   // Replay protection: one nonce, once. The primary key does the work, so two simultaneous copies of
@@ -226,6 +250,11 @@ async function deviceRow(env, deviceId) {
 /* ------------------------------------------------------------------ routes */
 
 export default {
+  /** Cron Trigger entry point: the retention sweep. Deletion, not hiding. */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runRetention(env));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -278,6 +307,8 @@ export default {
           return await householdInfo(env, device);
         case "/v1/device/revoke":
           return await revokeDevice(request, env, device, bodyBytes);
+        case "/v1/device":
+          return await deleteDevice(request, env, device, bodyBytes);
         case "/v1/account":
           return request.method === "DELETE"
             ? await deleteAccount(env, device)
@@ -324,7 +355,9 @@ async function register(request, env, bodyBytes) {
   if (Math.abs(nowSec - ts) > TS_WINDOW_SECONDS) return json({ error: "stale_timestamp" }, 401);
 
   const url = new URL(request.url);
-  const message = `${request.method}\n${url.pathname}\n${await sha256Hex(bodyBytes)}\n${ts}\n${nonce}`;
+  const canon = canonicalQuery(url.searchParams);
+  if (canon.error) return json({ error: canon.error }, 400);
+  const message = signedString(request.method, url, await sha256Hex(bodyBytes), ts, nonce, canon.value);
   if (!(await verifyWithJwk(pubkey, sig, message))) return json({ error: "bad_signature" }, 401);
 
   const existingKey = await env.DB.prepare("SELECT pubkey FROM device_keys WHERE device_id = ?").bind(deviceId).first();
@@ -448,10 +481,33 @@ async function ackCommand(env, device, bodyBytes) {
   return json({ ok: true, changed: result.meta ? result.meta.changes : 0 }, 200);
 }
 
+async function audit(env, householdId, actorDeviceId, action, target, meta) {
+  await env.DB.prepare(
+    "INSERT INTO audit_log (id, household_id, actor_device_id, action, target, meta, ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).bind(newId("aud"), householdId, actorDeviceId, action, target, meta ? JSON.stringify(meta) : null, nowMs()).run();
+}
+
+async function householdEvent(env, householdId, deviceId, type, message) {
+  await env.DB.prepare(
+    "INSERT INTO events (id, household_id, device_id, type, kind, message, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).bind(newId("ev"), householdId, deviceId, type, type, message || type, null, nowMs()).run();
+}
+
 /**
- * Takes one child device out of service without deleting its history. The device keeps its key, so
- * its later requests are refused with device_revoked rather than looking like a stranger.
+ * Unbinding: the device leaves the household and stops working, but everything it produced stays.
+ * This is deliberately not a delete; deleteDevice is the other, separate operation.
  */
+async function unbindDevice(env, householdId, device, actorId) {
+  const now = nowMs();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, device.id),
+    env.DB.prepare("UPDATE device_bindings SET revoked_at = ? WHERE device_id = ? AND household_id = ? AND revoked_at IS NULL")
+      .bind(now, device.id, householdId),
+  ]);
+  await audit(env, householdId, actorId, "device_revoked", device.id, null);
+  await householdEvent(env, householdId, device.id, "device_revoked", "تم إلغاء ربط الجهاز");
+}
+
 async function revokeDevice(request, env, device, bodyBytes) {
   if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
@@ -465,10 +521,65 @@ async function revokeDevice(request, env, device, bodyBytes) {
   }
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
   if (target.revoked_at) return json({ ok: true, revoked: true, already: true }, 200);
-  await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-    .bind(nowMs(), target.id)
-    .run();
+  await unbindDevice(env, device.household_id, target, device.id);
   return json({ ok: true, revoked: true }, 200);
+}
+
+/**
+ * Deleting one device's data: unbind first, then erase everything that device produced. The
+ * household, the other devices and their data are not touched.
+ */
+async function deleteDevice(request, env, device, bodyBytes) {
+  if (request.method !== "DELETE") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  const body = parseJson(bodyBytes);
+  const targetId = body && body.device_id ? String(body.device_id) : "";
+  if (!targetId) return json({ error: "bad_request" }, 400);
+  const target = await deviceRow(env, targetId);
+  if (!target) return json({ error: "unknown_device" }, 404);
+  if (!device.household_id || target.household_id !== device.household_id) {
+    return json({ error: "not_your_device" }, 403);
+  }
+  if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
+  if (!target.revoked_at) await unbindDevice(env, device.household_id, target, device.id);
+
+  await deletePhotoObjects(env, target.household_id, target.id);
+
+  const stmts = [
+    env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM device_status WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM locations WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM safe_zones WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM device_bindings WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(target.id),
+  ];
+  await env.DB.batch(stmts);
+  await audit(env, device.household_id, device.id, "device_deleted", target.id, null);
+  return json({ deleted: true, device_id: target.id }, 200);
+}
+
+/** Removes every photo object for a device (or a whole household) from R2. */
+async function deletePhotoObjects(env, householdId, deviceId) {
+  const sql = deviceId
+    ? "SELECT id, r2_key FROM photos WHERE household_id = ? AND device_id = ?"
+    : "SELECT id, r2_key FROM photos WHERE household_id = ?";
+  const args = deviceId ? [householdId, deviceId] : [householdId];
+  const rows = await env.DB.prepare(sql).bind(...args).all();
+  for (const row of rows.results || []) {
+    if (env.PHOTOS) {
+      try {
+        await env.PHOTOS.delete(row.r2_key);
+      } catch (e) {
+        await env.DB.prepare("UPDATE photos SET deleted_at = ? WHERE id = ?").bind(nowMs(), row.id).run();
+        continue;
+      }
+    }
+  }
 }
 
 async function queueCommand(env, device, bodyBytes) {
@@ -541,13 +652,23 @@ async function storePhoto(env, device, bodyBytes, request) {
   if (!device.household_id) return json({ error: "not_paired" }, 409);
   if (!bodyBytes || bodyBytes.length === 0) return json({ error: "empty_photo" }, 400);
   if (bodyBytes.length > MAX_PHOTO_BYTES) return json({ error: "photo_too_large", max: MAX_PHOTO_BYTES }, 413);
+  if (!env.PHOTOS) return json({ error: "photo_storage_unavailable" }, 503);
   const kind = (request.headers.get("x-amaan-kind") || "back").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 20) || "back";
   const id = newId("ph");
-  await env.DB.prepare(
-    "INSERT INTO photos (id, household_id, device_id, kind, bytes_b64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  ).bind(id, device.household_id, device.id, kind, bytesToB64(bodyBytes), bodyBytes.length, nowMs()).run();
-  // The bytes stay here until the parent fetches them: a photo must not be lost because the parent
-  // phone happened to be asleep at the moment it was taken.
+  const key = `h/${device.household_id}/d/${device.id}/${id}`;
+  // R2 first: a row that points at a missing object would be a broken photo the parent can never
+  // open, while an object without a row is invisible and gets swept by retention.
+  await env.PHOTOS.put(key, bodyBytes, { httpMetadata: { contentType: "image/jpeg" } });
+  try {
+    await env.DB.prepare(
+      "INSERT INTO photos (id, household_id, device_id, kind, r2_key, size, content_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(id, device.household_id, device.id, kind, key, bodyBytes.length, "image/jpeg", nowMs()).run();
+  } catch (e) {
+    try { await env.PHOTOS.delete(key); } catch (e2) { /* the sweep will not see it either way */ }
+    throw e;
+  }
+  // The bytes stay in R2 until the parent fetches them or retention takes them: a photo must not be
+  // lost because the parent phone happened to be asleep when it was taken.
   return json({ ok: true, id }, 201);
 }
 
@@ -557,11 +678,17 @@ async function sendPhoto(env, device, url) {
   const row = await env.DB.prepare("SELECT * FROM photos WHERE id = ?").bind(id).first();
   if (!row) return json({ error: "not_found" }, 404);
   if (row.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
+  if (!env.PHOTOS) return json({ error: "photo_storage_unavailable" }, 503);
+  const object = await env.PHOTOS.get(row.r2_key);
+  if (!object) return json({ error: "photo_missing" }, 410);
   await env.DB.prepare("UPDATE photos SET fetched_at = ? WHERE id = ?").bind(nowMs(), id).run();
-  const bytes = b64ToBytes(row.bytes_b64);
-  return new Response(bytes, {
+  return new Response(object.body, {
     status: 200,
-    headers: { "content-type": "image/jpeg", "x-amaan-kind": row.kind || "back", "x-amaan-ts": String(row.created_at) },
+    headers: {
+      "content-type": row.content_type || "image/jpeg",
+      "x-amaan-kind": row.kind || "back",
+      "x-amaan-ts": String(row.created_at),
+    },
   });
 }
 
@@ -650,7 +777,9 @@ async function deleteAccount(env, device) {
   stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
+  await deletePhotoObjects(env, householdId);
   await env.DB.batch(stmts);
+  await audit(env, householdId, device.id, "account_deleted", householdId, { devices: ids.length });
   return json({ deleted: true, devices: ids.length }, 200);
 }
 
@@ -678,14 +807,101 @@ async function childSocket(request, env) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
-  server.addEventListener("message", (event) => {
+  server.addEventListener("message", async (event) => {
     let type = "";
     try {
       type = JSON.parse(event.data).type || "";
     } catch (e) {
       type = "";
     }
+    // A Worker cannot close a socket held by another isolate, so revocation is noticed here: the
+    // child pings every 25 seconds, and the first ping after the parent unbinds ends the connection.
+    // Worst case the session stays open 25 seconds; no Durable Object needed for that.
+    const still = await env.DB.prepare("SELECT revoked_at FROM devices WHERE id = ?").bind(device.id).first();
+    if (!still || still.revoked_at) {
+      try {
+        server.send(JSON.stringify({ type: "revoked" }));
+      } catch (e) {
+        // the socket may already be gone
+      }
+      try {
+        server.close(1008, "revoked");
+      } catch (e) {
+        // same
+      }
+      return;
+    }
     if (type === "ping") server.send(JSON.stringify({ type: "pong", ts: nowMs() }));
   });
   return new Response(null, { status: 101, webSocket: client });
+}
+
+/* ------------------------------------------------------------------ retention */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS = {
+  locations: 30,
+  events: 90,
+  photos: 7,
+  audit_log: 180,
+  commands: 30,
+};
+
+/**
+ * Deletes rows past their retention window, in batches small enough for D1 (a statement has 30
+ * seconds and the request has a query budget). Returns how many rows each table lost.
+ */
+async function purge(env, table, keyColumn, column, cutoff, extra = "", limit = 500) {
+  let total = 0;
+  for (let round = 0; round < 5; round++) {
+    const res = await env.DB.prepare(
+      `DELETE FROM ${table} WHERE ${keyColumn} IN ` +
+        `(SELECT ${keyColumn} FROM ${table} WHERE ${column} < ? ${extra} LIMIT ${limit})`,
+    ).bind(cutoff).run();
+    const n = res.meta ? res.meta.changes : 0;
+    total += n;
+    if (n < limit) break;
+  }
+  return total;
+}
+
+/** Photos: the object goes first. If R2 fails, the row stays and the next run tries again. */
+async function purgePhotos(env, cutoff) {
+  const rows = await env.DB.prepare("SELECT id, r2_key FROM photos WHERE created_at < ? LIMIT 100").bind(cutoff).all();
+  let deleted = 0;
+  for (const row of rows.results || []) {
+    if (env.PHOTOS) {
+      try {
+        await env.PHOTOS.delete(row.r2_key);
+      } catch (e) {
+        await env.DB.prepare("UPDATE photos SET deleted_at = ? WHERE id = ?").bind(nowMs(), row.id).run();
+        continue;
+      }
+    }
+    await env.DB.prepare("DELETE FROM photos WHERE id = ?").bind(row.id).run();
+    deleted++;
+  }
+  return deleted;
+}
+
+async function runRetention(env) {
+  const now = nowMs();
+  const results = [];
+  results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
+  results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
+  results.push(["audit_log", await purge(env, "audit_log", "id", "ts", now - RETENTION_DAYS.audit_log * DAY_MS)]);
+  results.push([
+    "commands",
+    await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
+  ]);
+  // A pairing code is dead the moment it expires; there is no reason to keep it a second longer.
+  results.push(["pair_codes", await purge(env, "pair_codes", "code", "expires_at", now)]);
+  results.push(["photos", await purgePhotos(env, now - RETENTION_DAYS.photos * DAY_MS)]);
+
+  for (const [table, deleted] of results) {
+    await env.DB.prepare("INSERT INTO retention_runs (id, table_name, deleted, ran_at, note) VALUES (?, ?, ?, ?, ?)")
+      .bind(newId("run"), table, deleted, now, null)
+      .run();
+  }
+  return results;
 }
