@@ -60,6 +60,21 @@ class PhotoPathTest {
     }
 
     @Test
+    fun anIdOfPunctuationOnlyFallsBackInsteadOfBecomingUnderscores() {
+        assertEquals("photo.jpg", PhotoPath.fileName("///"))
+        assertEquals("photo.jpg", PhotoPath.fileName("..."))
+        assertEquals("photo.jpg", PhotoPath.fileName("   "))
+        assertEquals("photo.jpg", PhotoPath.fileName("_"))
+    }
+
+    @Test
+    fun aRealIdKeepsItsOwnCharacters() {
+        assertEquals("evt-123.jpg", PhotoPath.fileName("evt-123"))
+        assertEquals("_a_.jpg", PhotoPath.fileName("_a_"))
+        assertEquals("abc_1.jpg", PhotoPath.fileName("abc 1"))
+    }
+
+    @Test
     fun anUnknownPhotoIsNotClaimedToExist() {
         val filesDir = tempFilesDir()
         assertFalse(PhotoPath.file(filesDir, "never-saved").exists())
