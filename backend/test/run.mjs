@@ -1095,5 +1095,51 @@ function jpegBytes(n, seed = 1) {
     deleted.status === 200 && goneRow && goneRow.n === 0, JSON.stringify(goneRow));
 }
 
+// --------------------------------------------- 28. deleting an account leaves nothing behind
+// The rule the product promised: deleting the account erases the household, in one event, with no
+// row of any kind left. This walks every table that can hold a household's data, so a table added
+// later without a delete statement shows up here as a failure rather than as a leak in production.
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحذف", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  await call(kid, "POST", "/v1/event", { type: "status", battery: 44, locked: false, ts: Date.now() });
+  await call(kid, "POST", "/v1/event", { type: "location", lat: 30.1, lon: 31.2, accuracy: 5, ts: Date.now() });
+  await putPhoto(kid, jpegBytes(2048, 41));
+  await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "lock" });
+  await putAvatar(hh.parent, jpegBytes(2048, 42), kid.id);
+  await putAvatar(hh.parent, jpegBytes(2048, 43));
+
+  const hhId = hh.householdId;
+  const one = (sql, arg) => (db.prepare(sql).get(arg) || {}).n || 0;
+  check("account: the household has avatars before deletion",
+    one("SELECT COUNT(*) AS n FROM avatars WHERE household_id = ?", hhId) === 2,
+    String(one("SELECT COUNT(*) AS n FROM avatars WHERE household_id = ?", hhId)));
+  check("account: the household has photos and events before deletion",
+    one("SELECT COUNT(*) AS n FROM photos WHERE household_id = ?", hhId) > 0 &&
+      one("SELECT COUNT(*) AS n FROM events WHERE household_id = ?", hhId) > 0,
+    "no data to delete");
+
+  const del = await call(hh.parent, "DELETE", "/v1/account", {});
+  check("account: deletion succeeds", del.status === 200, `${del.status} ${JSON.stringify(del.body)}`);
+
+  const byHousehold = ["avatars", "photos", "events", "commands", "locations", "device_status",
+    "safe_zones", "pair_codes", "device_bindings", "audit_log"];
+  for (const table of byHousehold) {
+    const n = one(`SELECT COUNT(*) AS n FROM ${table} WHERE household_id = ?`, hhId);
+    check(`account: no ${table} row is left`, n === 0, `${n} row(s) left`);
+  }
+  const byDevice = ["device_keys", "nonces", "rate_limits", "avatars"];
+  for (const table of byDevice) {
+    for (const dev of [hh.parent, kid]) {
+      const n = one(`SELECT COUNT(*) AS n FROM ${table} WHERE device_id = ?`, dev.id);
+      check(`account: no ${table} row is left for a deleted device`, n === 0, `${n} row(s) left`);
+    }
+  }
+  check("account: the household row itself is gone", one("SELECT COUNT(*) AS n FROM households WHERE id = ?", hhId) === 0, "household row left");
+  check("account: no device row is left", one("SELECT COUNT(*) AS n FROM devices WHERE household_id = ?", hhId) === 0, "device row left");
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
