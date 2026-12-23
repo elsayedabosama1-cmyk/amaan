@@ -144,3 +144,30 @@ CREATE TABLE IF NOT EXISTS retention_runs (
   ran_at INTEGER NOT NULL,
   note TEXT
 );
+
+
+-- Protection state transitions. One row per real change, never one per request: the parent app
+-- notifies from these rows, so an alert cannot repeat for the same event. Written lazily, when the
+-- parent asks for the protection state (there is no cron on the free plan).
+CREATE TABLE IF NOT EXISTS protection_events (
+  id TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  state TEXT NOT NULL,             -- 'protected' | 'paused' | 'stopped'
+  prev_state TEXT,                 -- NULL for the first row ever recorded for that device
+  ts INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_protection_device ON protection_events (device_id, ts);
+
+-- Profile pictures (the parent's own, and one per child). Separate from photos on purpose: an
+-- avatar is not a live capture, it does not count against the photo quota, and the retention sweep
+-- never touches it. One row per device, so replacing an avatar frees the old bytes immediately.
+CREATE TABLE IF NOT EXISTS avatars (
+  device_id TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  bytes_b64 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
