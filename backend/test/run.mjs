@@ -1359,5 +1359,41 @@ function jpegBytes(n, seed = 1) {
   check("protection: another household sees none of these children", (r.body.children || []).length === 0, JSON.stringify(r.body.children));
 }
 
+// ------------------------------------------- 30. a stored photo must be announced to the parent
+// The parent app only learns about a photo from an event: it reads /v1/events and then pulls
+// /v1/photo?id=<event id>. On staging the bytes were stored and no event was written, so a photo
+// was taken, uploaded, and never seen. These checks hold the two halves together.
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الصور", pubkey: kid.pubkey });
+  const code = (await call(hh.parent, "POST", "/v1/pair/code", {})).body.code;
+  await call(kid, "POST", "/v1/pair/claim", { code });
+
+  const bytes = jpegBytes(3072, 77);
+  const up = await putPhoto(kid, bytes, "front");
+  check("photos: the upload answers 201 with the photo id", up.status === 201 && !!up.body.id, `${up.status} ${JSON.stringify(up.body).slice(0, 100)}`);
+  const photoId = up.body.id;
+
+  const ev = await call(hh.parent, "GET", "/v1/events?since=0");
+  const photoEvent = (ev.body.events || []).find((e) => e.type === "photo");
+  check("photos: an event of type photo is written for the parent", !!photoEvent, JSON.stringify((ev.body.events || []).map((e) => e.type)));
+  check("photos: the event id is the photo id, so the parent's pull finds the bytes", photoEvent?.id === photoId, `${photoEvent?.id} vs ${photoId}`);
+  check("photos: the event carries the kind", photoEvent?.kind === "front", String(photoEvent?.kind));
+
+  const got = await worker.fetch(new Request("https://relay.test/v1/photo?id=" + encodeURIComponent(photoId), {
+    headers: await signedHeaders(hh.parent, "GET", "/v1/photo?id=" + encodeURIComponent(photoId), new Uint8Array(0)),
+  }), env, {});
+  const fetched = new Uint8Array(await got.arrayBuffer());
+  check("photos: pulling by the event id returns the same bytes", got.status === 200 && fetched.length === bytes.length && fetched.every((b, i) => b === bytes[i]), `${got.status}/${fetched.length}`);
+
+  // A refused upload must not announce anything: the parent would otherwise chase a photo that is
+  // not there.
+  const before = (db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'photo'").get() || {}).n || 0;
+  const empty = await putPhoto(kid, new Uint8Array(0), "back");
+  const after = (db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'photo'").get() || {}).n || 0;
+  check("photos: a refused upload writes no event", empty.status === 400 && after === before, `${empty.status} ${before}->${after}`);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
