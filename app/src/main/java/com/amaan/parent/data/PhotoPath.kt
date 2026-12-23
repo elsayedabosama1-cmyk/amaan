@@ -32,6 +32,9 @@ object PhotoPath {
         val safe = buildString {
             for (ch in id) append(if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '_')
         }
-        return safe.ifBlank { "photo" } + ".jpg"
+        // An id of punctuation only ("///", "...", "   ") cleans to nothing but underscores, and
+        // that is not a name: it used to become "___.jpg" and every such photo landed on the same
+        // file. Anything with a real character keeps its cleaned id, underscores included.
+        return (if (safe.any { it != '_' }) safe else "photo") + ".jpg"
     }
 }
