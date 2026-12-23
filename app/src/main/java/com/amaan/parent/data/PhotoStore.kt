@@ -17,10 +17,22 @@ object PhotoStore {
 
     private const val MAX_FILES = 40
 
-    private fun dir(context: Context): File = File(context.filesDir, "photos").apply { mkdirs() }
+    /**
+     * The folder photos live in. The path itself comes from [PhotoPath], which the repository's
+     * lookup uses too: writing here and reading there is what made a saved photo vanish from the
+     * log after a restart.
+     */
+    fun dir(context: Context): File = PhotoPath.dir(context.filesDir).apply { mkdirs() }
+
+    /** Where the photo with this id is (or would be) stored. */
+    fun pathFor(context: Context, id: String): File = PhotoPath.file(context.filesDir, id)
+
+    /** The saved photo for this event id, if it is still on the phone. */
+    fun saved(context: Context, id: String): File? = pathFor(context, id).takeIf { exists(it.absolutePath) }
 
     fun save(context: Context, id: String, bytes: ByteArray): String? = runCatching {
-        val file = File(dir(context), "$id.jpg")
+        val file = pathFor(context, id)
+        file.parentFile?.mkdirs()
         file.writeBytes(bytes)
         prune(context)
         file.absolutePath
