@@ -136,6 +136,17 @@ check("parent sees the child with battery", r.status === 200 && r.body.children.
 r = await call(parent, "GET", "/v1/events?since=0");
 check("parent sees the events", r.status === 200 && r.body.events.length >= 2, JSON.stringify(r.body).slice(0, 120));
 
+// The parent app reads battery/lat/lon straight off the event, so the route must carry the payload
+// the child posted — flattened onto the event and kept as the nested object.
+const statusEvent = r.body.events.find((e) => e.type === "status");
+check("status event carries battery flattened", !!statusEvent && statusEvent.battery === 77, JSON.stringify(statusEvent));
+check("status event carries locked flattened", !!statusEvent && statusEvent.locked === true, JSON.stringify(statusEvent));
+const locEvent = r.body.events.find((e) => e.type === "location");
+check("location event carries lat flattened", !!locEvent && locEvent.lat === 30.04, JSON.stringify(locEvent));
+check("location event carries lon and accuracy flattened", !!locEvent && locEvent.lon === 31.23 && locEvent.accuracy === 8, JSON.stringify(locEvent));
+check("nested payload object is still there", !!statusEvent && !!statusEvent.payload && statusEvent.payload.battery === 77, JSON.stringify(statusEvent));
+check("the stored ts is not overwritten by the device clock", !!statusEvent && typeof statusEvent.ts === "number" && statusEvent.ts > 1_000_000_000_000, JSON.stringify(statusEvent && statusEvent.ts));
+
 // 6. photos survive until the parent fetches them
 const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8]);
 const photoBytes = enc.encode("jpegbytes");
