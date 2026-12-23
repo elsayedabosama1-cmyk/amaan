@@ -48,6 +48,9 @@ fun ProtectionSection(
     val protection = state.protection
     val now = if (protection.now > 0L) protection.now else System.currentTimeMillis()
     val overall = protection.worst()
+    // A state read minutes ago is not the current state: when the app cannot reach the relay, the
+    // section says so instead of showing the last answer as if it were live.
+    val stale = ProtectionLogic.stale(protection.now, now)
     val line = when {
         protection.children.isEmpty() -> "لسه مفيش جهاز طفل مربوط"
         protection.children.size == 1 -> ProtectionLogic.lastSeenLine(protection.children.first().lastSeenAt, now)
@@ -87,12 +90,16 @@ fun ProtectionSection(
                         color = DesignColors.MutedText
                     )
                     Text(
-                        ProtectionLogic.title(overall),
+                        if (stale) ProtectionLogic.staleTitle(overall) else ProtectionLogic.title(overall),
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp,
                         color = stateTint(overall)
                     )
-                    Text(line, fontSize = 11.sp, color = DesignColors.MutedText)
+                    Text(
+                        if (stale) ProtectionLogic.staleDetail(protection.now, now) else line,
+                        fontSize = 11.sp,
+                        color = DesignColors.MutedText
+                    )
                 }
                 Text("عرض", fontSize = 12.sp, color = DesignColors.HeaderBottom, fontWeight = FontWeight.Bold)
             }
@@ -131,6 +138,20 @@ fun ProtectionScreen(
             }
             TextButton(onClick = onRefresh) { Text("تحديث") }
             TextButton(onClick = onBack) { Text("رجوع") }
+        }
+
+        val stale = ProtectionLogic.stale(protection.now, now)
+        if (stale && protection.known) {
+            Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFFFFF6E5)) {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("الحالة مش لحظية", fontWeight = FontWeight.Bold, color = Color(0xFF8A5A00))
+                    Text(
+                        ProtectionLogic.staleDetail(protection.now, now),
+                        fontSize = 12.sp,
+                        color = Color(0xFF8A5A00)
+                    )
+                }
+            }
         }
 
         if (!protection.known) {
