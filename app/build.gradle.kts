@@ -12,8 +12,8 @@ android {
         applicationId = "com.amaan.parent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.1.7"
+        versionCode = 9
+        versionName = "1.1.8"
         resourceConfigurations += listOf("ar", "en")
 
         // Optional single-ABI build for a small installable APK:
