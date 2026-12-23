@@ -179,7 +179,14 @@ fun RootScreen(repo: ParentRepository) {
                     onOpenChild = { id ->
                         repo.selectChild(id)
                         route = "child"
-                    }
+                    },
+                    onAddChild = { route = "addchild" }
+                )
+
+                route == "addchild" -> AddChildScreen(
+                    state = state,
+                    onStartPairing = { scope.launch { repo.startPairing() } },
+                    onBack = { route = "children" }
                 )
 
                 route == "log" -> LogScreen(
@@ -201,7 +208,8 @@ fun RootScreen(repo: ParentRepository) {
                     onRegister = { scope.launch { repo.register() } },
                     onUnpair = { scope.launch { repo.unpair() } },
                     onReset = { scope.launch { repo.resetDevice() } },
-                    onDeleteAccount = { scope.launch { repo.deleteAccount() } }
+                    onDeleteAccount = { scope.launch { repo.deleteAccount() } },
+                    onAddChild = { route = "addchild" }
                 )
 
                 else -> HomeScreen(
@@ -216,7 +224,8 @@ fun RootScreen(repo: ParentRepository) {
                     onOpenPhoto = { path ->
                         photoPath = path
                         route = "photo"
-                    }
+                    },
+                    onAddChild = { route = "addchild" }
                 )
             }
         }
