@@ -789,20 +789,51 @@ async function listChildren(env, device) {
   return json({ children }, 200);
 }
 
+/**
+ * The payload keys the parent app reads straight off the event object (Models.kt: battery, locked,
+ * lat, lon, accuracy, kind, message, ts, bytes, sha256, live, online). Without them the map and the
+ * status card have nothing to draw, which is exactly what happened while this route returned the
+ * row columns only.
+ */
+const EVENT_PAYLOAD_KEYS = [
+  "battery", "locked", "lat", "lon", "accuracy", "kind", "message",
+  "ts", "bytes", "sha256", "live", "online",
+];
+
 async function listEvents(env, device, url) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
   const since = Number(url.searchParams.get("since") || "0") || 0;
   const rows = await env.DB.prepare(
-    "SELECT id, device_id, type, kind, message, ts FROM events WHERE household_id = ? AND ts >= ? ORDER BY ts DESC LIMIT 200",
+    "SELECT id, device_id, type, kind, message, payload, ts FROM events WHERE household_id = ? AND ts >= ? ORDER BY ts DESC LIMIT 200",
   ).bind(device.household_id, since).all();
-  const events = (rows.results || []).map((r) => ({
-    id: r.id,
-    device_id: r.device_id,
-    type: r.type,
-    kind: r.kind || r.type,
-    message: r.message || r.kind || r.type,
-    ts: r.ts,
-  }));
+  const events = (rows.results || []).map((r) => {
+    const out = {
+      id: r.id,
+      device_id: r.device_id,
+      type: r.type,
+      kind: r.kind || r.type,
+      message: r.message || r.kind || r.type,
+      ts: r.ts,
+    };
+    // The event body the child posted is kept as posted (row column `payload`) and also flattened
+    // onto the event, because that is the shape the parent app reads. A key already set from a real
+    // column (kind, message, ts) is never overwritten by the device's copy.
+    let payload = null;
+    try {
+      payload = r.payload ? JSON.parse(r.payload) : null;
+    } catch (e) {
+      payload = null; // a row written by an older build can hold something that is not JSON
+    }
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      for (const key of EVENT_PAYLOAD_KEYS) {
+        if (key in payload && payload[key] !== undefined && payload[key] !== null && !(key in out)) {
+          out[key] = payload[key];
+        }
+      }
+      out.payload = payload;
+    }
+    return out;
+  });
   return json({ events }, 200);
 }
 
