@@ -11,8 +11,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Lets the watchdog wake the phone on a schedule so a killed service comes back by itself. -->
+    <!-- Lets the watchdog wake the phone on a schedule so a killed service comes back by itself.
+         SCHEDULE_EXACT_ALARM is what Android 12/12L need for an exact alarm; USE_EXACT_ALARM is the
+         Android 13+ one that is granted at install with no prompt, which keeps the alarm exact (and
+         therefore exempt from the background foreground-service start restriction) even when the
+         user never turns on "alarms & reminders". A future Play release needs a declared use case
+         for USE_EXACT_ALARM; see README-AR.md. -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <application
         android:theme="@android:style/Theme.Material.NoActionBar"
