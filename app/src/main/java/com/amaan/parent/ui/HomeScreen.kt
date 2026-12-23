@@ -635,7 +635,11 @@ private fun AlertRow(
 /* ------------------------------------------------------------ shared bits */
 
 @Composable
-private fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
+/**
+ * The small heading above a section. `internal`, not `private`: the protection section lives in its
+ * own file and draws the same heading, and a second copy of it would drift from this one.
+ */
+internal fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
