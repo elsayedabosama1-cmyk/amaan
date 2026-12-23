@@ -77,15 +77,13 @@ fun ChildDetailScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .height(44.dp)
-                    .background(DesignColors.Navy, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(initials(child.name), color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            }
+            // The same picture the card shows, or the initials while there is none.
+            AvatarImage(
+                path = state.avatars[child.id],
+                initials = initials(child.name),
+                size = 44.dp,
+                background = DesignColors.Navy
+            )
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(child.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = DesignColors.Navy)
                 Text("جهاز الطفل المرتبط", fontSize = 11.sp, color = DesignColors.MutedText)
