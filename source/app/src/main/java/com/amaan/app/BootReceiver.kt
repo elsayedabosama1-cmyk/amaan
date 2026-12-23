@@ -3,16 +3,20 @@ package com.amaan.app
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 
 /**
  * Brings protection back after a reboot or after the app itself is updated, only if it was already
  * on. An update replaces the package and drops every scheduled alarm, so the watchdog has to be
  * re-armed here or the phone goes quiet after every install.
  *
- * It no longer starts the service itself. Android 15 refuses a foreground-service start straight
- * from BOOT_COMPLETED for the data-sync and camera types, and the old code swallowed that refusal,
- * so the phone stayed silent with nothing in the parent's app to explain it. Arming the watchdog is
- * always allowed: its alarm starts the service a minute later and re-arms itself from then on.
+ * It does two things, because one of them can be refused and protection must not depend on which:
+ *
+ *  1. starts the service straight away. Android 15 forbids launching a dataSync, camera,
+ *     mediaPlayback, phoneCall, mediaProjection or microphone service from BOOT_COMPLETED; location
+ *     is not on that list and this is a location service, so this start is allowed;
+ *  2. arms the watchdog, which covers the case where the direct start is refused and also keeps
+ *     bringing the service back afterwards.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
@@ -24,6 +28,11 @@ class BootReceiver : BroadcastReceiver() {
         if (!ConsentStore(ctx).isActive) return
         val settings = Settings(ctx)
         if (!settings.guardOn || !settings.paired) return
+        // A refusal here is not the end of the story: the alarm below is the second path.
+        runCatching {
+            val svc = Intent(ctx, GuardService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
+        }
         GuardWatchdog.schedule(ctx, afterMs = FIRST_ALARM_MS)
     }
 

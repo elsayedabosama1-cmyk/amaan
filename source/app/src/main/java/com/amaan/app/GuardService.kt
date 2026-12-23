@@ -21,6 +21,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Runs only on the monitored phone, with its knowledge: a permanent notification stays up the
@@ -38,6 +39,9 @@ class GuardService : LifecycleService() {
     private var permissionReported = false
     private var notification: Notification? = null
     private var foregroundTypes = 0
+
+    /** How many things need the camera right now; the foreground type follows this number. */
+    private val cameraUsers = AtomicInteger(0)
 
     private fun granted(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
@@ -92,15 +96,23 @@ class GuardService : LifecycleService() {
         // stream is actually running (withCameraType / holdCameraForStream).
         if (!granted(Manifest.permission.ACCESS_FINE_LOCATION) && !granted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
             // Without a location permission there is no foreground type this app may legally hold,
-            // so the service cannot stay up. Say it out loud instead of going quiet.
-            val why = "الحماية اتوقفت مؤقتًا: إذن الموقع مش ممنوح على فون $name"
-            runCatching { StopReporter.report(this, why) }
-            alert(why)
+            // so the service cannot stay up. Say it out loud instead of going quiet, but only every
+            // few hours: the watchdog restarts this service on its own interval, and an unthrottled
+            // notice would become a notification and a server event every fifteen minutes.
+            pauseNotice("الحماية اتوقفت مؤقتًا: إذن الموقع مش ممنوح على فون $name")
             stopSelf()
             return START_NOT_STICKY
         }
         notification = notif
-        raiseForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        if (!raiseForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)) {
+            // startForeground was refused (a background start the platform will not allow, or a
+            // permission the type needs and does not have). A service that never reaches the
+            // foreground is killed within seconds and the watchdog would repeat that for ever, so
+            // stop cleanly and say why instead of leaving the process to be killed in a loop.
+            pauseNotice("الحماية اتوقفت مؤقتًا: أندرويد رفض تشغيل خدمة الحماية على فون $name")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         if (!settings.paired) {
             alert("الجهاز لسه مش مربوط. اربطيه من شاشة التطبيق الأول.")
@@ -164,36 +176,51 @@ class GuardService : LifecycleService() {
      * startForeground again with the same notification, which is the only way a service may add or
      * drop a type.
      */
-    private fun raiseForeground(types: Int) {
+    /** True only when the service actually reached the foreground with [types]. */
+    private fun raiseForeground(types: Int): Boolean {
         foregroundTypes = types
-        val notif = notification ?: return
-        runCatching {
+        val notif = notification ?: return false
+        return runCatching {
             if (Build.VERSION.SDK_INT >= 29) startForeground(11, notif, types) else startForeground(11, notif)
-        }
+            true
+        }.getOrDefault(false)
     }
 
     /**
-     * A capture needs the camera type while it runs and only then: a service that holds the camera
-     * type for its whole life is exactly what Android 14 refuses to start from the background.
+     * The camera type is held while at least one thing needs the camera, and dropped when the last
+     * one is done. A counter rather than a plain add/remove, because commands run concurrently (the
+     * channel launches each one in its own coroutine): a capture finishing while a stream is running
+     * must not take the camera type away from the stream.
      */
-    private suspend fun <T> withCameraType(block: suspend () -> T): T {
-        if (granted(Manifest.permission.CAMERA)) {
+    private fun holdCamera() {
+        if (cameraUsers.incrementAndGet() == 1 && granted(Manifest.permission.CAMERA)) {
             raiseForeground(foregroundTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         }
-        return try {
-            block()
-        } finally {
+    }
+
+    private fun releaseCamera() {
+        if (cameraUsers.decrementAndGet() <= 0) {
+            cameraUsers.set(0)
             raiseForeground(foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA.inv())
         }
     }
 
-    /** A stream outlives the command that started it, so its camera type is held until it ends. */
+    /** A capture: the camera type is held for exactly as long as the block runs. */
+    private suspend fun <T> withCameraType(block: suspend () -> T): T {
+        holdCamera()
+        return try {
+            block()
+        } finally {
+            releaseCamera()
+        }
+    }
+
+    /** A stream outlives the command that started it, so its hold is released when the stream ends. */
     private fun holdCameraForStream() {
-        if (!granted(Manifest.permission.CAMERA)) return
-        raiseForeground(foregroundTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        holdCamera()
         scope.launch {
             while (Streamer.isRunning) delay(1_000)
-            raiseForeground(foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA.inv())
+            releaseCamera()
         }
     }
 
@@ -207,19 +234,44 @@ class GuardService : LifecycleService() {
     override fun onTimeout(startId: Int, fgsType: Int) = onForegroundTimeout()
 
     private fun onForegroundTimeout() {
-        val settings = Settings(this)
-        val message = "الحماية اتوقفت مؤقتًا على فون ${settings.childName}: النظام وقّف الخدمة، وهترجع لوحدها."
-        settings.notice = message
-        runCatching { StopReporter.report(this, message) }
+        pauseNotice("الحماية اتوقفت مؤقتًا على فون ${Settings(this).childName}: النظام وقّف الخدمة، وهترجع لوحدها.")
         GuardWatchdog.schedule(this)
         stopSelf()
     }
 
-    private fun alert(text: String) {
+    private companion object {
+        /** Fixed, so a repeated "protection paused" notice replaces the last one instead of stacking. */
+        const val ALERT_ID = 4242
+
+        /** At most one pause notice every six hours, however often the service is restarted. */
+        const val PAUSE_NOTICE_GAP_MS = 6 * 60 * 60 * 1000L
+    }
+
+    /**
+     * [id] below zero means a fresh notification every time (two different alerts should both stay
+     * visible); a fixed id means the next one replaces the previous, which is what a repeating
+     * "protection paused" notice needs.
+     */
+    private fun alert(text: String, id: Int = -1) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify((0..100000).random(), NotificationCompat.Builder(this, "amaan_alert")
+        nm.notify(if (id >= 0) id else (0..100000).random(), NotificationCompat.Builder(this, "amaan_alert")
             .setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("أمان").setContentText(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).build())
+    }
+
+    /**
+     * One notice per [PAUSE_NOTICE_GAP_MS] at most, on the fixed [ALERT_ID] so repeated pauses
+     * replace each other instead of stacking, and reported through the queue that survives being
+     * offline. Every path that stops protection on purpose goes through here.
+     */
+    private fun pauseNotice(message: String) {
+        val now = System.currentTimeMillis()
+        val settings = Settings(this)
+        if (now - settings.lastPauseNotice < PAUSE_NOTICE_GAP_MS) return
+        settings.lastPauseNotice = now
+        settings.notice = message
+        runCatching { StopReporter.report(this, message) }
+        alert(message, ALERT_ID)
     }
 
     private suspend fun beacon() {

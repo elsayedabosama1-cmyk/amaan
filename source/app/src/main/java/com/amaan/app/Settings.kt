@@ -39,6 +39,9 @@ class Settings(ctx: Context) {
     /** One line the child sees about the parent's last decision. */
     var notice: String get() = sp.getString("notice", "") ?: ""; set(v) { sp.edit().putString("notice", v).apply() }
 
+    /** When protection last told the parent it paused, so a repeating restart cannot spam it. */
+    var lastPauseNotice: Long get() = sp.getLong("last_pause_notice", 0L); set(v) { sp.edit().putLong("last_pause_notice", v).apply() }
+
     /**
      * Photo requests stay off until they are turned on here on this phone. A camera the parent can
      * open without the phone agreeing is exactly what this switch prevents; it defaults to off so a
