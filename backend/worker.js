@@ -1008,6 +1008,9 @@ async function deleteAccount(env, device) {
   for (const id of ids) {
     for (const sql of perDevice) stmts.push(env.DB.prepare(sql).bind(id));
   }
+  // Profile pictures belong to the household, not to the device that uploaded them: a child's
+  // picture was set by the parent, so deleting devices one by one would never reach it.
+  stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
