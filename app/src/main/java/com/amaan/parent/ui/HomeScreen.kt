@@ -80,7 +80,8 @@ fun HomeScreen(
     onOpenChild: (String) -> Unit,
     onOpenLog: () -> Unit,
     onRefresh: () -> Unit,
-    onOpenPhoto: (String?) -> Unit
+    onOpenPhoto: (String?) -> Unit,
+    onAddChild: () -> Unit
 ) {
     val kids = remember(state.children, state.events, state.deviceId) {
         ChildViews.all(state.children, state.events, state.deviceId)
@@ -116,7 +117,8 @@ fun HomeScreen(
             kids = kids,
             selectedId = state.selectedChildId,
             onSelect = onSelectChild,
-            onOpen = onOpenChild
+            onOpen = onOpenChild,
+            onAddChild = onAddChild
         )
         AlertsSection(
             alerts = alerts,
@@ -321,13 +323,16 @@ private fun ChildrenSection(
     kids: List<ChildView>,
     selectedId: String?,
     onSelect: (String) -> Unit,
-    onOpen: (String) -> Unit
+    onOpen: (String) -> Unit,
+    onAddChild: () -> Unit
 ) {
     SectionTitle(text = "أبناؤنا", icon = Icons.Filled.Person)
     if (kids.isEmpty()) {
         EmptyCard(
             title = "لسه مفيش أبناء مربوطين",
-            body = "لما تربط جهاز ابنك، هيظهر هنا بكارت فيه البطارية والموقع وآخر تحديث."
+            body = "اربط جهاز ابنك عشان تبدأ المتابعة: هنولّد رمز، تكتبه في تطبيق الطفل على موبايله.",
+            actionLabel = "إضافة طفل",
+            onAction = onAddChild
         )
         return
     }
@@ -341,6 +346,31 @@ private fun ChildrenSection(
                 selected = child.id == selectedId,
                 onSelect = { onSelect(child.id) },
                 onOpen = { onOpen(child.id) }
+            )
+        }
+        AddChildButton(onAddChild)
+    }
+}
+
+/** The one obvious way to add another child, on every screen that lists children. */
+@Composable
+fun AddChildButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth().clickable { onClick() },
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFFE8F0F8),
+        border = androidx.compose.foundation.BorderStroke(1.dp, DesignColors.HeaderBottom)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "+  إضافة طفل",
+                color = DesignColors.HeaderBottom,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
             )
         }
     }
@@ -592,7 +622,12 @@ private fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector
 }
 
 @Composable
-private fun EmptyCard(title: String, body: String) {
+private fun EmptyCard(
+    title: String,
+    body: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
         shape = RoundedCornerShape(20.dp),
@@ -620,6 +655,17 @@ private fun EmptyCard(title: String, body: String) {
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 4.dp)
             )
+            if (actionLabel != null && onAction != null) {
+                Surface(
+                    modifier = Modifier.padding(top = 12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = DesignColors.Navy
+                ) {
+                    TextButton(onClick = onAction) {
+                        Text(actionLabel, color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
     }
 }
@@ -639,7 +685,8 @@ internal fun initials(name: String): String {
 fun ChildrenTab(
     state: RepoState,
     onSelectChild: (String) -> Unit,
-    onOpenChild: (String) -> Unit
+    onOpenChild: (String) -> Unit,
+    onAddChild: () -> Unit
 ) {
     val kids = remember(state.children, state.events, state.deviceId) {
         ChildViews.all(state.children, state.events, state.deviceId)
@@ -654,7 +701,9 @@ fun ChildrenTab(
         if (kids.isEmpty()) {
             EmptyCard(
                 title = "لسه مفيش أبناء مربوطين",
-                body = "لما تربط جهاز ابنك، هيظهر هنا بكارت فيه البطارية والموقع وآخر تحديث."
+                body = "اربط جهاز ابنك عشان تبدأ المتابعة: هنولّد رمز، تكتبه في تطبيق الطفل على موبايله.",
+                actionLabel = "إضافة طفل",
+                onAction = onAddChild
             )
         } else {
             Column(
@@ -669,6 +718,7 @@ fun ChildrenTab(
                         onOpen = { onOpenChild(child.id) }
                     )
                 }
+                AddChildButton(onAddChild)
             }
         }
         Box(Modifier.height(12.dp))
