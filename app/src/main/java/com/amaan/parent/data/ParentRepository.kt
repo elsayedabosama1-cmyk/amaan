@@ -1,0 +1,676 @@
+package com.amaan.parent.data
+
+import android.content.Context
+import com.amaan.parent.net.AmaanApi
+import com.amaan.parent.net.AmaanSocket
+import com.amaan.parent.notify.Notifier
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * The whole parent side in one place: registration, pairing, commands, the parent socket,
+ * polling fallback, photo frames and notifications.
+ *
+ * Nothing here talks to anything except the relay's documented routes.
+ */
+class ParentRepository private constructor(private val app: Context) {
+
+    val store = Store(app)
+    private val api = AmaanApi(store)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshLock = Mutex()
+
+    private val _state = MutableStateFlow(RepoState())
+    val state: StateFlow<RepoState> = _state.asStateFlow()
+
+    private var activeCount = 0
+    private var pollJob: Job? = null
+    private var socket: AmaanSocket? = null
+    private var initialLoadDone = false
+    private var lastHouseholdTry = 0L
+
+    init {
+        val cached = loadCachedEvents()
+        _state.value = derived(
+            RepoState(
+                baseUrl = store.baseUrl,
+                registered = store.registered,
+                deviceName = store.deviceName,
+                deviceId = store.deviceId,
+                childDeviceId = store.childDeviceId,
+                zoneLat = store.zoneLat.takeIf { !it.isNaN() },
+                zoneLon = store.zoneLon.takeIf { !it.isNaN() },
+                zoneRadiusM = store.zoneRadiusM,
+                styleUrl = store.styleUrl,
+                serviceEnabled = store.serviceEnabled,
+                events = cached
+            ),
+            cached
+        )
+    }
+
+    /* ------------------------------------------------------------ lifecycle */
+
+    fun acquire() {
+        activeCount += 1
+        if (activeCount == 1) startSync()
+    }
+
+    fun release() {
+        activeCount = (activeCount - 1).coerceAtLeast(0)
+        if (activeCount == 0) stopSync()
+    }
+
+    private fun startSync() {
+        if (!store.registered || store.baseUrl.isBlank()) return
+        // The relay has no parent socket: /v1/ws/parent does not exist there. The poll below is the
+        // channel, and it was always the delivery guarantee even when the socket was up.
+        if (socket != null) {
+            runCatching { socket?.stop() }
+            socket = null
+        }
+        if (pollJob == null) {
+            pollJob = scope.launch {
+                while (isActive) {
+                    refresh()
+                    delay(15_000L)
+                }
+            }
+        }
+    }
+
+    private fun stopSync() {
+        socket?.stop()
+        socket = null
+        pollJob?.cancel()
+        pollJob = null
+        _state.value = _state.value.copy(socketConnected = false)
+    }
+
+    /* ------------------------------------------------------------- settings */
+
+    fun setBaseUrl(url: String) {
+        store.baseUrl = url
+        refreshFromStore()
+        if (store.registered && store.baseUrl.isNotBlank()) {
+            stopSync()
+            startSync()
+        }
+    }
+
+    fun setDeviceName(name: String) {
+        store.deviceName = name
+        _state.value = _state.value.copy(deviceName = name)
+    }
+
+    fun setStyleUrl(url: String) {
+        store.styleUrl = url
+        _state.value = _state.value.copy(styleUrl = url)
+    }
+
+    fun setServiceEnabled(enabled: Boolean) {
+        store.serviceEnabled = enabled
+        _state.value = _state.value.copy(serviceEnabled = enabled)
+    }
+
+    fun clearMessages() {
+        _state.value = _state.value.copy(message = null, error = null)
+    }
+
+    private fun refreshFromStore() {
+        _state.value = _state.value.copy(
+            baseUrl = store.baseUrl,
+            registered = store.registered,
+            deviceName = store.deviceName,
+            deviceId = store.deviceId,
+            childDeviceId = store.childDeviceId,
+            childName = store.childName,
+            zoneLat = store.zoneLat.takeIf { !it.isNaN() },
+            zoneLon = store.zoneLon.takeIf { !it.isNaN() },
+            zoneRadiusM = store.zoneRadiusM,
+            styleUrl = store.styleUrl,
+            serviceEnabled = store.serviceEnabled
+        )
+    }
+
+    /* ---------------------------------------------------------- registration */
+
+    suspend fun register(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (store.baseUrl.isBlank()) {
+            return@withContext fail("لازم تحط رابط الخادم الأول")
+        }
+        busy(true)
+        try {
+            val res = api.register(store.deviceName.ifBlank { "أب" })
+            when (res.code) {
+                201, 409 -> {
+                    store.registered = true
+                    refreshFromStore()
+                    _state.value = _state.value.copy(message = "الجهاز اتسجل. المفتاح جوه Keystore.")
+                    startSync()
+                    refresh()
+                    Result.success(Unit)
+                }
+                401 -> fail("التوقيع مرفوض (${res.message()}). اتأكد إن ساعة الموبايل مضبوطة.")
+                else -> fail("التسجيل فشل: ${res.message()}")
+            }
+        } catch (e: Exception) {
+            fail(e.message ?: "التسجيل فشل")
+        } finally {
+            busy(false)
+        }
+    }
+
+    suspend fun checkHealth(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val res = api.health()
+            if (res.ok) {
+                _state.value = _state.value.copy(message = "الخادم شغال ✓")
+                Result.success(Unit)
+            } else {
+                fail("الخادم رد ${res.code}")
+            }
+        } catch (e: Exception) {
+            fail("مش قادر أوصل للخادم: ${e.message}")
+        }
+    }
+
+    /* --------------------------------------------------------------- pairing */
+
+    suspend fun startPairing(): Result<String> = withContext(Dispatchers.IO) {
+        if (!store.registered) {
+            return@withContext failResult("سجل الجهاز الأول")
+        }
+        busy(true)
+        try {
+            val res = api.pairStart()
+            if (!res.ok) {
+                return@withContext failResult("كود الربط فشل: ${res.message()}")
+            }
+            val code = res.json?.optString("code").orEmpty()
+            // The relay answers expires_in (seconds from now). The old one answered expires_at (an
+            // absolute second). Both are read, so the countdown on the setup screen is right either
+            // way instead of sitting at zero.
+            val absolute = res.json?.optLong("expires_at", 0L) ?: 0L
+            val inSeconds = res.json?.optLong("expires_in", 0L) ?: 0L
+            val expiresAt = when {
+                absolute > 0L -> absolute
+                inSeconds > 0L -> System.currentTimeMillis() / 1000L + inSeconds
+                else -> 0L
+            }
+            if (code.isBlank()) {
+                return@withContext failResult("الخادم مرجعش كود")
+            }
+            _state.value = _state.value.copy(
+                pairCode = code,
+                pairExpiresAt = expiresAt,
+                message = "الكود صالح ١٠ دقايق. دخّله على موبايل الابنة."
+            )
+            // The parent learns about the child only through its first event.
+            scope.launch {
+                repeat(20) {
+                    refresh()
+                    if (store.childDeviceId != null) return@launch
+                    delay(15_000L)
+                }
+            }
+            Result.success(code)
+        } catch (e: Exception) {
+            failResult("كود الربط فشل: ${e.message}")
+        } finally {
+            busy(false)
+        }
+    }
+
+    /* -------------------------------------------------------------- commands */
+
+    suspend fun sendCommand(type: String, payload: JSONObject? = null): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            if (!store.registered) {
+                return@withContext fail("سجل الجهاز الأول")
+            }
+            try {
+                val res = api.command(type, payload)
+                when {
+                    res.ok -> {
+                        _state.value = _state.value.copy(message = "الأمر اتبعت ✓")
+                        Result.success(Unit)
+                    }
+                    res.code == 409 && res.message().contains("no_child") ->
+                        fail("مفيش جهاز ابنة مربوط لسه")
+                    res.code == 409 -> fail("لسه مفيش ربط. اعمل كود ربط الأول.")
+                    res.code == 429 -> fail("بعّتت أوامر كتير في وقت قصير. استنى دقيقة.")
+                    res.code == 401 || res.code == 403 -> {
+                        authProblem(res.code, res.message())
+                        fail("الجهاز مش مقبول على الخادم (${res.message()})")
+                    }
+                    else -> fail("الأمر فشل: ${res.message()}")
+                }
+            } catch (e: Exception) {
+                fail("الأمر فشل: ${e.message}")
+            }
+        }
+
+    suspend fun setZone(lat: Double, lon: Double, radiusM: Int): Result<Unit> {
+        val payload = JSONObject()
+            .put("lat", lat)
+            .put("lon", lon)
+            .put("radius_m", radiusM)
+        val result = sendCommand("set_zone", payload)
+        if (result.isSuccess) {
+            store.zoneLat = lat
+            store.zoneLon = lon
+            store.zoneRadiusM = radiusM
+            _state.value = _state.value.copy(zoneLat = lat, zoneLon = lon, zoneRadiusM = radiusM)
+        }
+        return result
+    }
+
+    suspend fun clearZone(): Result<Unit> {
+        val result = sendCommand("clear_zone", null)
+        if (result.isSuccess) {
+            store.zoneLat = Double.NaN
+            store.zoneLon = Double.NaN
+            _state.value = _state.value.copy(zoneLat = null, zoneLon = null)
+        }
+        return result
+    }
+
+    /**
+     * Deletes the household on the relay and everything this phone kept: the registration, the
+     * cached events and the saved photos. The screens only go back to setup after the relay says
+     * the data is gone — a local wipe that quietly left the server copy behind would be the worst
+     * of both worlds.
+     */
+    suspend fun deleteAccount(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val res = api.deleteAccount()
+            if (!res.ok) {
+                return@withContext fail("حذف بيانات الأسرة فشل: ${res.message()}")
+            }
+            stopSync()
+            store.wipeRegistration()
+            PhotoStore.clear(app)
+            _state.value = RepoState(
+                baseUrl = store.baseUrl,
+                deviceName = store.deviceName,
+                styleUrl = store.styleUrl,
+                serviceEnabled = store.serviceEnabled,
+                message = "اتمسحت بيانات الأسرة من الخادم ومن الجهاز."
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("حذف بيانات الأسرة فشل: ${e.message}")
+        }
+    }
+
+    /* ---------------------------------------------------------------- revoke */
+
+    suspend fun unpair(): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = store.childDeviceId
+        if (child == null) {
+            return@withContext fail("لسه مفيش جهاز ابنة معروف. مفيش حاجة تتلغي.")
+        }
+        try {
+            val res = api.revoke(child)
+            if (!res.ok) {
+                return@withContext fail("إلغاء الربط فشل: ${res.message()}")
+            }
+            store.clearPairing()
+            // The photos of that child must not stay on this phone after the link is gone.
+            PhotoStore.clear(app)
+            _state.value = _state.value.copy(
+                childDeviceId = null,
+                pairCode = null,
+                events = emptyList(),
+                message = "تم إلغاء ربط موبايل الابنة."
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إلغاء الربط فشل: ${e.message}")
+        }
+    }
+
+    /**
+     * Full reset: revoke this device on the relay, then come back with a fresh device id and
+     * the same Keystore key.
+     */
+    suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            runCatching { api.revoke(store.deviceId) }
+            stopSync()
+            store.wipeRegistration()
+            PhotoStore.clear(app)
+            _state.value = RepoState(
+                baseUrl = store.baseUrl,
+                deviceName = store.deviceName,
+                deviceId = store.deviceId,
+                styleUrl = store.styleUrl,
+                serviceEnabled = store.serviceEnabled
+            )
+            register()
+        } catch (e: Exception) {
+            fail("إعادة الضبط فشلت: ${e.message}")
+        }
+    }
+
+    /* ----------------------------------------------------------------- events */
+
+    suspend fun refresh() = withContext(Dispatchers.IO) {
+        refreshLock.withLock {
+            if (!store.registered || store.baseUrl.isBlank()) return@withLock
+            val since = if (store.lastEventTs <= 0L) 0L else (store.lastEventTs - 2L).coerceAtLeast(0L)
+            val res = try {
+                api.events(since)
+            } catch (e: Exception) {
+                return@withLock
+            }
+            if (!res.ok) {
+                if (res.code == 401 || res.code == 403) authProblem(res.code, res.message())
+                return@withLock
+            }
+            if (store.childDeviceId == null || store.childName == null) discoverChild()
+
+            val array = res.json?.optJSONArray("events") ?: return@withLock
+            val known = _state.value.events.map { it.id }.toSet()
+            val fresh = ArrayList<AmEvent>(array.length())
+            for (i in 0 until array.length()) {
+                val event = parseEvent(array.getJSONObject(i)) ?: continue
+                if (event.id !in known) {
+                    val local = event.withLocalPhoto(app)
+                    fresh.add(if (local.photoPath == null) fetchPhoto(local) else local)
+                }
+            }
+
+            if (fresh.isNotEmpty()) {
+                val merged = (_state.value.events + fresh)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.createdAt }
+                    .take(200)
+                store.lastEventTs = maxOf(store.lastEventTs, merged.maxOfOrNull { it.createdAt } ?: 0L)
+                store.eventsCache = eventsToJson(merged)
+
+                _state.value = derived(_state.value.copy(events = merged), merged)
+                if (initialLoadDone) notifyFor(fresh)
+            }
+            initialLoadDone = true
+        }
+    }
+
+    /**
+     * GET /v1/household is the clean way to learn the paired child. The relay may not have it
+     * yet (404), and then the first event from the child is what identifies it.
+     * Expected shape: {"household_id": "...", "devices": [{"id": "...", "role": "child", ...}]}.
+     */
+    private fun discoverChild() {
+        val now = System.currentTimeMillis()
+        if (now - lastHouseholdTry < 20_000L) return
+        lastHouseholdTry = now
+        val res = try {
+            api.household()
+        } catch (e: Exception) {
+            return
+        }
+        if (!res.ok) return
+        val json = res.json ?: return
+        val child = childFrom(json) ?: return
+        if (child.first.isBlank() || child.first == store.deviceId) return
+        store.childDeviceId = child.first
+        if (child.second != null) store.childName = child.second
+        _state.value = _state.value.copy(childDeviceId = child.first, childName = child.second)
+    }
+
+    /** Returns (device id, name) of the paired child, whichever shape the relay answers with. */
+    private fun childFrom(json: JSONObject): Pair<String, String?>? {
+        json.optString("child_device_id").takeIf { it.isNotBlank() }?.let { return it to null }
+        json.optJSONObject("child")?.let { child ->
+            val id = child.optString("device_id").ifBlank { child.optString("id") }
+            if (id.isNotBlank()) return id to child.optString("name").takeIf { n -> n.isNotBlank() }
+        }
+        json.optJSONArray("children")?.let { children ->
+            for (i in 0 until children.length()) {
+                val child = children.optJSONObject(i) ?: continue
+                val id = child.optString("id").ifBlank { child.optString("device_id") }
+                if (id.isNotBlank()) return id to child.optString("name").takeIf { n -> n.isNotBlank() }
+            }
+        }
+        val devices = json.optJSONArray("devices") ?: return null
+        for (i in 0 until devices.length()) {
+            val device = devices.optJSONObject(i) ?: continue
+            if (device.optString("role") != "child") continue
+            val id = device.optString("id").ifBlank { device.optString("device_id") }
+            if (id.isNotBlank()) {
+                return id to device.optString("name").takeIf { n -> n.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun onPhotoFrame(meta: JSONObject, bytes: ByteArray) {
+        val id = meta.optString("id").ifBlank { "photo-${System.currentTimeMillis()}" }
+        val kind = meta.optString("kind", "back")
+        val createdAt = meta.optLong("created_at", System.currentTimeMillis() / 1000L)
+        val path = PhotoStore.save(app, id, bytes)
+
+        val event = AmEvent(
+            id = id,
+            deviceId = _state.value.childDeviceId.orEmpty(),
+            type = "photo",
+            createdAt = createdAt,
+            payload = JSONObject()
+                .put("kind", kind)
+                .put("bytes", bytes.size)
+                .put("sha256", meta.optString("sha256"))
+                .put("live", true),
+            photoPath = path
+        )
+        val merged = (listOf(event) + _state.value.events)
+            .distinctBy { it.id }
+            .sortedByDescending { it.createdAt }
+            .take(200)
+        store.eventsCache = eventsToJson(merged)
+        store.lastEventTs = maxOf(store.lastEventTs, createdAt)
+        _state.value = derived(
+            _state.value.copy(
+                events = merged,
+                lastPhotoPath = path ?: _state.value.lastPhotoPath,
+                lastPhotoAt = createdAt
+            ),
+            merged
+        )
+        Notifier.alert(
+            app,
+            "صورة جديدة",
+            if (kind == "front") "سيلفي وصل من موبايل الابنة" else "صورة وصلت من موبايل الابنة",
+            id.hashCode()
+        )
+    }
+
+    private fun notifyFor(fresh: List<AmEvent>) {
+        for (event in fresh) {
+            when (event.type) {
+                "alert" -> Notifier.alert(
+                    app,
+                    "تنبيه من موبايل الابنة",
+                    alertBody(event),
+                    event.id.hashCode()
+                )
+                "photo" -> Notifier.alert(
+                    app,
+                    "صورة جديدة",
+                    if (event.payload.text("kind") == "front") "سيلفي وصل" else "صورة وصلت",
+                    event.id.hashCode()
+                )
+                else -> Unit
+            }
+        }
+    }
+
+    private fun alertBody(event: AmEvent): String {
+        event.payload.text("message")?.let { return it }
+        return when (event.payload.text("kind")) {
+            "zone_exit" -> "خرجت من النطاق المحدد"
+            "zone_enter" -> "دخلت النطاق المحدد"
+            "photo_blocked" -> "طلب الصورة اترفض: الكاميرا مقفولة من فونها"
+            "photo_declined" -> "رفضت طلب الصورة"
+            "sharing_off" -> "أوقفت المشاركة من فونها"
+            "sharing_on" -> "رجّعت المشاركة"
+            "permission_missing" -> "إذن ناقص على موبايل الابنة"
+            else -> "تنبيه جديد من موبايل الابنة"
+        }
+    }
+
+    /* ------------------------------------------------------------- internals */
+
+    private fun derived(base: RepoState, events: List<AmEvent>): RepoState {
+        val location = events.firstOrNull { it.type == "location" }
+        val status = events.firstOrNull { it.type == "status" }
+        val photo = events.firstOrNull { it.type == "photo" && it.photoPath != null }
+        val child = events.firstOrNull { it.deviceId.isNotBlank() && it.deviceId != store.deviceId }?.deviceId
+
+        if (child != null && store.childDeviceId != child) store.childDeviceId = child
+
+        val lat = location?.payload.num("lat")
+        val lon = location?.payload.num("lon")
+
+        return base.copy(
+            childDeviceId = store.childDeviceId,
+            location = if (lat != null && lon != null) GeoPoint(lat, lon) else base.location,
+            locationAt = location?.createdAt ?: base.locationAt,
+            locationAccuracy = location?.payload.num("accuracy") ?: base.locationAccuracy,
+            battery = status?.payload.int("battery") ?: base.battery,
+            locked = status?.payload.bool("locked") ?: base.locked,
+            statusAt = status?.createdAt ?: base.statusAt,
+            lastPhotoPath = photo?.photoPath ?: base.lastPhotoPath,
+            lastPhotoAt = photo?.createdAt ?: base.lastPhotoAt
+        )
+    }
+
+    /**
+     * 403 means the device was revoked. 401 means the relay does not know this device at all — which
+     * is what happens after the household is deleted from the relay. Both end the same way for the
+     * user: the registration is gone and the app goes back to setup. A 401 is not a network error.
+     */
+    private fun authProblem(code: Int, message: String) {
+        if (code == 401 || code == 403) {
+            store.wipeRegistration()
+            stopSync()
+            PhotoStore.clear(app)
+            _state.value = _state.value.copy(
+                registered = false,
+                childDeviceId = null,
+                events = emptyList(),
+                error = if (code == 403) {
+                    "الجهاز ده ملغي على الخادم. سجّل من جديد."
+                } else {
+                    "الخادم مش عارف الجهاز ده — غالبًا اتمسح من السيرفر. سجّل من جديد."
+                }
+            )
+        } else {
+            _state.value = _state.value.copy(
+                error = "مشكلة في الخادم (${message.ifBlank { code.toString() }})."
+            )
+        }
+    }
+
+    private fun onSelfRevoked() {
+        stopSync()
+        store.wipeRegistration()
+        _state.value = _state.value.copy(
+            registered = false,
+            childDeviceId = null,
+            pairCode = null,
+            events = emptyList(),
+            socketConnected = false,
+            error = "الجهاز ده اتلغى من الطرف التاني. سجّل من جديد."
+        )
+    }
+
+    private fun busy(value: Boolean) {
+        _state.value = _state.value.copy(busy = value)
+    }
+
+    private fun fail(message: String): Result<Unit> {
+        _state.value = _state.value.copy(error = message)
+        return Result.failure(IllegalStateException(message))
+    }
+
+    private fun failResult(message: String): Result<String> {
+        _state.value = _state.value.copy(error = message)
+        return Result.failure(IllegalStateException(message))
+    }
+
+    private fun loadCachedEvents(): List<AmEvent> {
+        val raw = store.eventsCache ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                parseEvent(array.getJSONObject(i))?.withLocalPhoto(app)
+            }.sortedByDescending { it.createdAt }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun eventsToJson(events: List<AmEvent>): String {
+        val array = JSONArray()
+        events.forEach { event ->
+            array.put(
+                JSONObject()
+                    .put("id", event.id)
+                    .put("device_id", event.deviceId)
+                    .put("type", event.type)
+                    .put("created_at", event.createdAt)
+                    .put("payload", event.payload ?: JSONObject.NULL)
+            )
+        }
+        return array.toString()
+    }
+
+    /** The socket used to push the bytes; now the parent pulls them by event id and stores them. */
+    private fun fetchPhoto(event: AmEvent): AmEvent {
+        if (event.type != "photo") return event
+        val photo = try {
+            api.photoBytes(event.id)
+        } catch (e: Exception) {
+            return event
+        }
+        if (photo.code == 401 || photo.code == 403) {
+            // The relay does not know this device any more. Every other route would answer the same,
+            // so end the session here instead of leaving the app half working with no explanation.
+            authProblem(photo.code, "photo ${photo.code}")
+            return event
+        }
+        val bytes = photo.bytes ?: return event
+        val path = PhotoStore.save(app, event.id, bytes) ?: return event
+        return event.copy(photoPath = path)
+    }
+
+    private fun AmEvent.withLocalPhoto(context: Context): AmEvent {
+        if (type != "photo") return this
+        val file = File(File(context.cacheDir, "photos"), "$id.jpg")
+        return if (file.exists()) copy(photoPath = file.absolutePath) else this
+    }
+
+    companion object {
+        @Volatile
+        private var instance: ParentRepository? = null
+
+        fun get(context: Context): ParentRepository =
+            instance ?: synchronized(this) {
+                instance ?: ParentRepository(context.applicationContext).also { instance = it }
+            }
+    }
+}
