@@ -921,5 +921,75 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("compat: revoking another household's device answers 403 not_same_household", cross.status === 403 && cross.body.error === "not_same_household", JSON.stringify(cross.body));
 }
 
+// ---------------------------------------------------------------- 26. two children in one household
+// The relay used to refuse a second child (household_full). These checks hold the behaviour that
+// replaced it: two children in one household, each with its own data, events and commands.
+{
+  const hh = await household();
+  const parent = hh.parent;
+  const kidA = await device();
+  const kidB = await device();
+
+  await call(kidA, "POST", "/v1/register", { role: "child", name: "سارة", pubkey: kidA.pubkey });
+  const claimA = await call(kidA, "POST", "/v1/pair/claim", { code: hh.code });
+  check("two children: the first child claims the code", claimA.status === 200, JSON.stringify(claimA.body));
+
+  const codeB = await call(parent, "POST", "/v1/pair/code", {});
+  await call(kidB, "POST", "/v1/register", { role: "child", name: "منى", pubkey: kidB.pubkey });
+  const claimB = await call(kidB, "POST", "/v1/pair/claim", { code: codeB.body.code });
+  check(
+    "two children: a second child claims its own code in the same household",
+    claimB.status === 200 && claimB.body.household_id === claimA.body.household_id,
+    JSON.stringify(claimB.body),
+  );
+
+  const kids = await call(parent, "GET", "/v1/children");
+  const listed = (kids.body.children || []).map((c) => c.id).sort();
+  check(
+    "two children: /v1/children lists both of them",
+    kids.status === 200 && listed.length === 2 && listed.includes(kidA.id) && listed.includes(kidB.id),
+    JSON.stringify(kids.body).slice(0, 200),
+  );
+
+  await call(kidA, "POST", "/v1/event", { type: "status", battery: 50, locked: true, ts: Date.now() });
+  await call(kidB, "POST", "/v1/event", { type: "status", battery: 90, locked: false, ts: Date.now() });
+  const after = await call(parent, "GET", "/v1/children");
+  const rowA = (after.body.children || []).find((c) => c.id === kidA.id);
+  const rowB = (after.body.children || []).find((c) => c.id === kidB.id);
+  check(
+    "two children: each child keeps its own battery and lock state",
+    !!rowA && !!rowB && rowA.battery === 50 && rowA.locked === true && rowB.battery === 90 && rowB.locked === false,
+    JSON.stringify(after.body.children || []).slice(0, 200),
+  );
+
+  const ev = await call(parent, "GET", "/v1/events?since=0");
+  const statuses = (ev.body.events || []).filter((e) => e.type === "status");
+  check(
+    "two children: both children's events arrive, each stamped with its own device_id",
+    statuses.some((e) => e.device_id === kidA.id) && statuses.some((e) => e.device_id === kidB.id),
+    JSON.stringify(statuses.map((e) => e.device_id)).slice(0, 200),
+  );
+
+  const cmd = await call(parent, "POST", "/v1/command", { device_id: kidB.id, type: "status" });
+  check("two children: a command names one child", cmd.status === 201, JSON.stringify(cmd.body));
+  const nextA = await call(kidA, "GET", "/v1/command/next");
+  const nextB = await call(kidB, "GET", "/v1/command/next");
+  check(
+    "two children: only the targeted child receives the command",
+    nextB.status === 200 && nextB.body && nextB.body.command && nextB.body.command.type === "status" &&
+      (nextA.status === 204 || !nextA.body || !nextA.body.command),
+    JSON.stringify({ a: nextA.status, b: nextB.status }).slice(0, 120),
+  );
+
+  const hhInfo = await call(parent, "GET", "/v1/household");
+  const hhIds = (hhInfo.body.children || []).map((c) => c.id).sort();
+  check(
+    "two children: /v1/household lists both",
+    hhInfo.status === 200 && hhIds.length === 2 && hhIds.includes(kidA.id) && hhIds.includes(kidB.id),
+    JSON.stringify(hhInfo.body).slice(0, 200),
+  );
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
+
