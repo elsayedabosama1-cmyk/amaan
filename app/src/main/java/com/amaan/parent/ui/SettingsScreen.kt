@@ -147,6 +147,21 @@ fun SettingsScreen(
                 }
             }
 
+            SectionCard(title = "الصور والتخزين") {
+                val storage = state.storage
+                Text(
+                    "الصور على السيرفر: ٦٠ صورة و١٦ ميجا لكل بيت — الحصة دي مشتركة بين كل الأبناء، مش لكل طفل.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    if (storage == null) "مفيش أرقام استهلاك لسه."
+                    else "مستخدم: ${storage.photos ?: 0} صورة" +
+                        (storage.bytes?.let { " — ${it / 1024} كيلوبايت" } ?: ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             SectionCard(title = "الخريطة") {
                 OutlinedTextField(
                     value = style,
