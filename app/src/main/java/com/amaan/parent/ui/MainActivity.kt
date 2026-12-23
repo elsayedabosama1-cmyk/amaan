@@ -41,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -129,7 +130,9 @@ fun RootScreen(repo: ParentRepository) {
     val selected = kids.firstOrNull { it.id == state.selectedChildId } ?: kids.firstOrNull()
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHost) },
+        // The snackbar is drawn inside the content area below, not in the Scaffold's own slot: the
+        // slot sits behind the navigation bar, so a message covered the tabs. Inside the content,
+        // the Scaffold's padding has already lifted everything above the bar.
         bottomBar = {
             if (state.registered) {
                 NavigationBar(containerColor = androidx.compose.ui.graphics.Color.White) {
@@ -143,6 +146,12 @@ fun RootScreen(repo: ParentRepository) {
         }
     ) { inner ->
         Box(Modifier.fillMaxSize().padding(inner)) {
+            SnackbarHost(
+                hostState = snackbarHost,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
             when {
                 !state.registered -> SetupScreen(
                     state = state,
