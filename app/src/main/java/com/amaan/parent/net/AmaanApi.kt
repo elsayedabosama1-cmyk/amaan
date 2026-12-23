@@ -92,15 +92,11 @@ class AmaanApi(private val store: Store) {
         }
     }
 
-    fun register(name: String): Res {
-        val body = JSONObject()
-            .put("role", "parent")
-            .put("name", name)
-            .put("pubkey", DeviceKeys.publicJwk())
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        return call("POST", "/v1/register", body)
-    }
+    fun register(name: String): Res = call(
+        "POST",
+        "/v1/register",
+        registerBody(name, DeviceKeys.publicJwk()).toString().toByteArray(Charsets.UTF_8)
+    )
 
     fun pairStart(): Res = call("POST", "/v1/pair/code", "{}".toByteArray())
 
@@ -179,5 +175,15 @@ class AmaanApi(private val store: Store) {
     companion object {
         private const val JSON = "application/json; charset=utf-8"
         private const val OCTET = "application/octet-stream"
+
+        /**
+         * The exact body POST /v1/register sends. `pubkey` is a JSON object (the JWK itself), not
+         * the JWK's text: the relay reads x and y off the object, and a string is answered with
+         * bad_pubkey. Split out so a unit test can hold the shape without an Android keystore.
+         */
+        fun registerBody(name: String, pubkeyJwk: String): JSONObject = JSONObject()
+            .put("role", "parent")
+            .put("name", name)
+            .put("pubkey", JSONObject(pubkeyJwk))
     }
 }
