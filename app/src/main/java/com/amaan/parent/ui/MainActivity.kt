@@ -110,6 +110,12 @@ fun RootScreen(repo: ParentRepository) {
     }
 
     val snackbarHost = remember { SnackbarHostState() }
+    // Pictures are fetched once the household list is known, and again whenever a hash changes:
+    // the fetch itself is skipped when the phone already has that picture.
+    LaunchedEffect(state.children) {
+        repo.refreshAvatars()
+    }
+
     LaunchedEffect(state.error, state.message) {
         val text = state.error ?: state.message
         if (text != null) {
@@ -180,7 +186,10 @@ fun RootScreen(repo: ParentRepository) {
                         repo.selectChild(id)
                         route = "child"
                     },
-                    onAddChild = { route = "addchild" }
+                    onAddChild = { route = "addchild" },
+                    onAvatarPicked = { bytes, target ->
+                        scope.launch { repo.setAvatar(bytes, target) }
+                    }
                 )
 
                 route == "addchild" -> AddChildScreen(
