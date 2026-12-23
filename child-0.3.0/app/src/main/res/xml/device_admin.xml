@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  No device-admin policies are requested. This admin exists only to keep the app from being
+  uninstalled with one tap; the blocking itself comes from usage access plus the overlay.
+-->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+    </uses-policies>
+</device-admin>
