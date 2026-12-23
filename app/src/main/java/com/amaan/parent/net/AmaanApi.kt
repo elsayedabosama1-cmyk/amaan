@@ -122,6 +122,25 @@ class AmaanApi(private val store: Store) {
     /** The paired child as the relay sees it: battery, locked screen, last seen. */
     fun children(): Res = call("GET", "/v1/children")
 
+    /** The app list one child reported. Empty until that child has uploaded one. */
+    fun apps(deviceId: String): Res =
+        call("GET", "/v1/apps?device_id=" + java.net.URLEncoder.encode(deviceId, "UTF-8"))
+
+    /** The block/unblock commands for one child, newest first. */
+    fun commands(deviceId: String, state: String? = null): Res {
+        var path = "/v1/commands?device_id=" + java.net.URLEncoder.encode(deviceId, "UTF-8")
+        if (!state.isNullOrBlank()) path += "&state=" + java.net.URLEncoder.encode(state, "UTF-8")
+        return call("GET", path)
+    }
+
+    /**
+     * Sends a block or unblock command to one child. The body is exactly the contract's shape:
+     * `{device_id, type, payload:{package, until}}`. The relay refuses a protected or unknown
+     * package, and the app shows that refusal instead of pretending the block is on.
+     */
+    fun blockCommand(body: org.json.JSONObject): Res =
+        call("POST", "/v1/command", body.toString().toByteArray(Charsets.UTF_8))
+
     /** The protection state of every child, and the transitions the relay recorded. */
     fun protection(): Res = call("GET", "/v1/protection")
 
