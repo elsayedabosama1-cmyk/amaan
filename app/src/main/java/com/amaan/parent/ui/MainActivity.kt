@@ -158,6 +158,7 @@ fun RootScreen(repo: ParentRepository) {
                     onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
                     onClearZone = { scope.launch { repo.clearZone() } },
                     onUnpair = { scope.launch { repo.unpair() } },
+                    onSelectChild = { id -> repo.selectChild(id) },
                     onOpenLog = { route = "log" },
                     onOpenSettings = { route = "settings" },
                     onPairNow = { route = "main" },
