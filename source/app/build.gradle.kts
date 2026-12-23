@@ -27,7 +27,7 @@ val signingReady = keyStorePath != null && keyStorePassword != null &&
 
 // Every build must carry a versionCode that never repeats, otherwise Android refuses the update.
 // CI passes the commit count; a local build falls back to the next code after 0.2.7 (vc 10).
-val buildVersionCode = (System.getenv("AMAAN_VERSION_CODE") ?: "12").toIntOrNull() ?: 12
+val buildVersionCode = (System.getenv("AMAAN_VERSION_CODE") ?: "13").toIntOrNull() ?: 13
 
 android {
     namespace = "com.amaan.app"
@@ -37,7 +37,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = buildVersionCode
-        versionName = "0.2.9"
+        versionName = "0.2.10"
     }
 
     signingConfigs {
