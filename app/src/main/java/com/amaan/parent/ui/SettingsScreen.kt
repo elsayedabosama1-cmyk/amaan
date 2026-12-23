@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -20,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,7 +53,8 @@ fun SettingsScreen(
     onRegister: () -> Unit,
     onUnpair: () -> Unit,
     onReset: () -> Unit,
-    onDeleteAccount: () -> Unit
+    onDeleteAccount: () -> Unit,
+    onAddChild: () -> Unit
 ) {
     var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var name by remember(state.deviceName) { mutableStateOf(state.deviceName) }
@@ -189,6 +192,28 @@ fun SettingsScreen(
                         enabled = style.isNotBlank(),
                         modifier = Modifier.weight(1f)
                     ) { Text("حفظ") }
+                }
+            }
+
+            SectionCard(title = "الأبناء") {
+                if (state.children.isEmpty()) {
+                    Text("مفيش أبناء مربوطين لسه.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    state.children.forEach { child ->
+                        Text(
+                            "• ${child.name ?: child.id.take(6)}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = DesignColors.Navy
+                ) {
+                    TextButton(onClick = onAddChild) {
+                        Text("+  إضافة طفل", color = androidx.compose.ui.graphics.Color.White)
+                    }
                 }
             }
 
