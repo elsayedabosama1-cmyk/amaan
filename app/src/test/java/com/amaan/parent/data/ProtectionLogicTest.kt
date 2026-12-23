@@ -125,6 +125,16 @@ class ProtectionLogicTest {
     }
 
     @Test
+    fun anOldAnswerIsNeverShownAsTheCurrentState() {
+        val now = 1766400000000L
+        assertFalse(ProtectionLogic.stale(now - 30_000L, now))
+        assertTrue(ProtectionLogic.stale(now - 10 * 60_000L, now))
+        assertTrue("a state that never arrived is not fresh", ProtectionLogic.stale(0L, now))
+        assertTrue(ProtectionLogic.staleTitle(ProtectionState.PROTECTED).contains("آخر حالة معروفة"))
+        assertTrue(ProtectionLogic.staleDetail(now - 10 * 60_000L, now).contains("مش لحظية"))
+    }
+
+    @Test
     fun theStepsMatchTheStateAndProtectedHasNone() {
         assertTrue(ProtectionLogic.instructions(ProtectionState.PROTECTED).isEmpty())
         assertTrue(ProtectionLogic.instructions(ProtectionState.PAUSED).size >= 3)
