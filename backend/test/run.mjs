@@ -990,6 +990,110 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   );
 }
 
+// ---------------------------------------------------------------- 27. profile pictures
+// Avatars are not photos: separate table, separate route, no quota, no retention. These checks hold
+// the rules that matter — the size ceiling, JPEG only, one row per device (so a replacement frees
+// the old bytes), a 304 when the app already has that picture, and a household that cannot touch
+// another household's pictures.
+async function putAvatar(dev, bytes, target) {
+  const path = "/v1/avatar";
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const msg = `PUT\n${path}\n${await sha256Hex(bytes)}\n${ts}\n${nonce}`;
+  const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.kp.privateKey, enc.encode(msg)));
+  const headers = {
+    "x-amaan-device": dev.id,
+    "x-amaan-ts": String(ts),
+    "x-amaan-nonce": nonce,
+    "x-amaan-sig": sig,
+    "content-type": "image/jpeg",
+  };
+  if (target) headers["x-amaan-target"] = target;
+  const res = await worker.fetch(new Request("https://relay.test" + path, { method: "PUT", headers, body: bytes }), env, {});
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  return { status: res.status, body };
+}
+function jpegBytes(n, seed = 1) {
+  const out = new Uint8Array(n);
+  out[0] = 0xff;
+  out[1] = 0xd8;
+  for (let i = 2; i < n; i++) out[i] = (i * 31 + seed) & 0xff;
+  return out;
+}
+
+{
+  const hh = await household();
+  const parent = hh.parent;
+  const kidA = await device();
+  const kidB = await device();
+  await call(kidA, "POST", "/v1/register", { role: "child", name: "سارة", pubkey: kidA.pubkey });
+  await call(kidA, "POST", "/v1/pair/claim", { code: hh.code });
+  const codeB = await call(parent, "POST", "/v1/pair/code", {});
+  await call(kidB, "POST", "/v1/register", { role: "child", name: "منى", pubkey: kidB.pubkey });
+  await call(kidB, "POST", "/v1/pair/claim", { code: codeB.body.code });
+
+  const picture = jpegBytes(4096, 7);
+  const up = await putAvatar(parent, picture, kidA.id);
+  check("avatar: a parent sets a child's picture and gets its hash back",
+    up.status === 200 && up.body.ok === true && typeof up.body.hash === "string" && up.body.size === 4096,
+    JSON.stringify(up.body));
+
+  const path = "/v1/avatar?device=" + kidA.id;
+  const got = await worker.fetch(new Request("https://relay.test" + path, {
+    headers: await signedHeaders(parent, "GET", path, new Uint8Array(0)),
+  }), env, {});
+  const bytes = new Uint8Array(await got.arrayBuffer());
+  check("avatar: the parent fetches the same bytes back",
+    got.status === 200 && bytes.length === picture.length && bytes.every((b, i) => b === picture[i]),
+    `${got.status}/${bytes.length}`);
+
+  const sameHash = await worker.fetch(new Request("https://relay.test" + path + "&hash=" + up.body.hash, {
+    headers: await signedHeaders(parent, "GET", path + "&hash=" + up.body.hash, new Uint8Array(0)),
+  }), env, {});
+  check("avatar: the app that already has this picture gets 304 and no bytes",
+    sameHash.status === 304, String(sameHash.status));
+
+  const replaced = await putAvatar(parent, jpegBytes(2048, 99), kidA.id);
+  check("avatar: replacing it gives a new hash",
+    replaced.status === 200 && replaced.body.hash !== up.body.hash, JSON.stringify(replaced.body));
+  const rowCount = db.prepare("SELECT COUNT(*) AS n FROM avatars WHERE device_id = ?").get(kidA.id);
+  check("avatar: a replacement leaves one row, so the old bytes are gone",
+    rowCount && rowCount.n === 1, JSON.stringify(rowCount));
+
+  const big = new Uint8Array(150 * 1024 + 1);
+  big[0] = 0xff; big[1] = 0xd8;
+  const tooBig = await putAvatar(parent, big, kidA.id);
+  check("avatar: anything over 150 KB is refused with 413",
+    tooBig.status === 413 && tooBig.body.error === "avatar_too_large", JSON.stringify(tooBig.body));
+
+  const notJpeg = await putAvatar(parent, new Uint8Array([1, 2, 3, 4]), kidA.id);
+  check("avatar: a body that is not a JPEG is refused",
+    notJpeg.status === 400 && notJpeg.body.error === "bad_image", JSON.stringify(notJpeg.body));
+
+  const kids = await call(parent, "GET", "/v1/children");
+  const row = (kids.body.children || []).find((c) => c.id === kidA.id);
+  check("avatar: /v1/children carries the picture hash so the app knows when to refetch",
+    !!row && row.avatar_hash === replaced.body.hash, JSON.stringify(row || {}).slice(0, 160));
+
+  const sibling = await putAvatar(kidB, jpegBytes(1024, 3), kidA.id);
+  check("avatar: a child cannot change a sibling's picture",
+    sibling.status === 403 && sibling.body.error === "parent_only", JSON.stringify(sibling.body));
+
+  const own = await putAvatar(kidB, jpegBytes(1024, 5));
+  check("avatar: a child can still set its own picture", own.status === 200, JSON.stringify(own.body));
+
+  const otherHh = await household();
+  const stranger = await putAvatar(otherHh.parent, jpegBytes(1024, 9), kidA.id);
+  check("avatar: another household cannot touch this child's picture",
+    stranger.status === 403 && stranger.body.error === "not_your_device", JSON.stringify(stranger.body));
+
+  const deleted = await call(parent, "DELETE", "/v1/device", { device_id: kidA.id });
+  const goneRow = db.prepare("SELECT COUNT(*) AS n FROM avatars WHERE device_id = ?").get(kidA.id);
+  check("avatar: deleting the device removes its picture too",
+    deleted.status === 200 && goneRow && goneRow.n === 0, JSON.stringify(goneRow));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
-
