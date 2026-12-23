@@ -11,6 +11,22 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Text
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.amaan.parent.data.ChildViews
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -102,7 +118,23 @@ fun RootScreen(repo: ParentRepository) {
         }
     }
 
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHost) }) { inner ->
+    val kids = ChildViews.all(state.children, state.events, state.deviceId)
+    val selected = kids.firstOrNull { it.id == state.selectedChildId } ?: kids.firstOrNull()
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHost) },
+        bottomBar = {
+            if (state.registered) {
+                NavigationBar(containerColor = androidx.compose.ui.graphics.Color.White) {
+                    BottomTab("الرئيسية", Icons.Filled.Home, route, "main") { route = "main" }
+                    BottomTab("الأبناء", Icons.Filled.Person, route, "children") { route = "children" }
+                    BottomTab("الخريطة", Icons.Filled.LocationOn, route, "map") { route = "map" }
+                    BottomTab("التنبيهات", Icons.Filled.Notifications, route, "log") { route = "log" }
+                    BottomTab("الإعدادات", Icons.Filled.Settings, route, "settings") { route = "settings" }
+                }
+            }
+        }
+    ) { inner ->
         Box(Modifier.fillMaxSize().padding(inner)) {
             when {
                 !state.registered -> SetupScreen(
@@ -118,6 +150,43 @@ fun RootScreen(repo: ParentRepository) {
                 route == "photo" -> PhotoViewerScreen(
                     path = photoPath,
                     onBack = { route = "main" }
+                )
+
+                route == "child" -> ChildDetailScreen(
+                    state = state,
+                    child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
+                    onCommand = { type -> scope.launch { repo.sendCommand(type) } },
+                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
+                    onClearZone = { scope.launch { repo.clearZone() } },
+                    onUnpair = { scope.launch { repo.unpair() } },
+                    onOpenPhoto = { path ->
+                        photoPath = path
+                        route = "photo"
+                    },
+                    onBack = { route = "main" }
+                )
+
+                route == "map" -> MapScreen(
+                    state = state,
+                    child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
+                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
+                    onClearZone = { scope.launch { repo.clearZone() } }
+                )
+
+                route == "children" -> ChildrenTab(
+                    state = state,
+                    onSelectChild = { id -> repo.selectChild(id) },
+                    onOpenChild = { id ->
+                        repo.selectChild(id)
+                        route = "child"
+                    },
+                    onAddChild = { route = "addchild" }
+                )
+
+                route == "addchild" -> AddChildScreen(
+                    state = state,
+                    onStartPairing = { scope.launch { repo.startPairing() } },
+                    onBack = { route = "children" }
                 )
 
                 route == "log" -> LogScreen(
@@ -139,36 +208,59 @@ fun RootScreen(repo: ParentRepository) {
                     onRegister = { scope.launch { repo.register() } },
                     onUnpair = { scope.launch { repo.unpair() } },
                     onReset = { scope.launch { repo.resetDevice() } },
-                    onDeleteAccount = { scope.launch { repo.deleteAccount() } }
-                )
-
-                !state.paired && route != "home" -> SetupScreen(
-                    state = state,
-                    onSaveUrl = { repo.setBaseUrl(it) },
-                    onSaveName = { repo.setDeviceName(it) },
-                    onRegister = { scope.launch { repo.register() } },
-                    onPair = { scope.launch { repo.startPairing() } },
-                    onHealth = { scope.launch { repo.checkHealth() } },
-                    onSkip = { route = "home" }
+                    onDeleteAccount = { scope.launch { repo.deleteAccount() } },
+                    onAddChild = { route = "addchild" }
                 )
 
                 else -> HomeScreen(
                     state = state,
-                    onCommand = { type -> scope.launch { repo.sendCommand(type) } },
-                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
-                    onClearZone = { scope.launch { repo.clearZone() } },
-                    onUnpair = { scope.launch { repo.unpair() } },
                     onSelectChild = { id -> repo.selectChild(id) },
+                    onOpenChild = { id ->
+                        repo.selectChild(id)
+                        route = "child"
+                    },
                     onOpenLog = { route = "log" },
-                    onOpenSettings = { route = "settings" },
-                    onPairNow = { route = "main" },
                     onRefresh = { scope.launch { repo.refresh() } },
                     onOpenPhoto = { path ->
                         photoPath = path
                         route = "photo"
-                    }
+                    },
+                    onAddChild = { route = "addchild" }
                 )
             }
         }
     }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.BottomTab(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    current: String,
+    target: String,
+    onClick: () -> Unit
+) {
+    val active = current == target
+    NavigationBarItem(
+        selected = active,
+        onClick = onClick,
+        icon = {
+            Icon(
+                icon,
+                contentDescription = label,
+                modifier = Modifier.size(22.dp),
+                tint = if (active) DesignColors.Navy else DesignColors.MutedText
+            )
+        },
+        label = {
+            Text(
+                label,
+                fontSize = 11.sp,
+                color = if (active) DesignColors.Navy else DesignColors.MutedText
+            )
+        },
+        colors = NavigationBarItemDefaults.colors(
+            indicatorColor = androidx.compose.ui.graphics.Color.Transparent
+        )
+    )
 }
