@@ -144,3 +144,16 @@ CREATE TABLE IF NOT EXISTS retention_runs (
   ran_at INTEGER NOT NULL,
   note TEXT
 );
+
+
+-- Profile pictures (the parent's own, and one per child). Separate from photos on purpose: an
+-- avatar is not a live capture, it does not count against the photo quota, and the retention sweep
+-- never touches it. One row per device, so replacing an avatar frees the old bytes immediately.
+CREATE TABLE IF NOT EXISTS avatars (
+  device_id TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  bytes_b64 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
