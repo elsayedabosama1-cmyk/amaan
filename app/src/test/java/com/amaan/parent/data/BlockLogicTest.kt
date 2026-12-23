@@ -96,6 +96,10 @@ class BlockLogicTest {
         val failed = BlockCommand("c2", "block", "q", null, null, BlockState.FAILED, "permission_missing", now, now, 0)
         val expired = BlockCommand("c3", "block", "r", null, now - 1000L, BlockState.EXPIRED, null, now, now, now)
 
+        // A queued command is not a block: the phone has not received it yet.
+        assertTrue("pending is not blocking", !BlockState.PENDING.blocking)
+        assertTrue(BlockState.RECEIVED.blocking && BlockState.ACTIVE.blocking)
+        assertNull(BlockLogic.activeBlock(listOf(pending), "p", now))
         assertTrue(BlockLogic.stateLabel(listOf(pending), "p", now).contains("في الطريق"))
         assertTrue(BlockLogic.stateLabel(listOf(failed), "q", now).contains("صلاحية الاستخدام"))
         assertEquals("الحجب خلص", BlockLogic.stateLabel(listOf(expired), "r", now))
