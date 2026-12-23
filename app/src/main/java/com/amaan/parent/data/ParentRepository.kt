@@ -19,7 +19,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 
 /**
  * The whole parent side in one place: registration, pairing, commands, the parent socket,
@@ -42,6 +41,8 @@ class ParentRepository private constructor(private val app: Context) {
     private var socket: AmaanSocket? = null
     private var initialLoadDone = false
     private var lastHouseholdTry = 0L
+    private var lastChildrenTry = 0L
+    private var lastStorageTry = 0L
 
     init {
         val cached = loadCachedEvents()
@@ -98,6 +99,7 @@ class ParentRepository private constructor(private val app: Context) {
         socket = null
         pollJob?.cancel()
         pollJob = null
+        // No socket exists to be "connected": the flag now only mirrors the last real sync.
         _state.value = _state.value.copy(socketConnected = false)
     }
 
@@ -377,13 +379,28 @@ class ParentRepository private constructor(private val app: Context) {
             val res = try {
                 api.events(since)
             } catch (e: Exception) {
+                recordSyncFailure(e.message ?: "مش قادر أوصل للخادم")
                 return@withLock
             }
             if (!res.ok) {
+                recordSyncFailure("الخادم رد ${res.code}: ${res.message()}")
                 if (res.code == 401 || res.code == 403) authProblem(res.code, res.message())
                 return@withLock
             }
+            recordSyncSuccess()
             if (store.childDeviceId == null || store.childName == null) discoverChild()
+            // Battery and lock state from the relay itself, not only from the last status event:
+            // once a minute is enough and costs one small signed GET.
+            val now = System.currentTimeMillis()
+            if (now - lastChildrenTry > 60_000L) {
+                lastChildrenTry = now
+                refreshChildren()
+            }
+            // Storage numbers move slowly (rows and photos), so five minutes is plenty.
+            if (now - lastStorageTry > 300_000L) {
+                lastStorageTry = now
+                refreshStorage()
+            }
 
             val array = res.json?.optJSONArray("events") ?: return@withLock
             val known = _state.value.events.map { it.id }.toSet()
@@ -397,10 +414,7 @@ class ParentRepository private constructor(private val app: Context) {
             }
 
             if (fresh.isNotEmpty()) {
-                val merged = (_state.value.events + fresh)
-                    .distinctBy { it.id }
-                    .sortedByDescending { it.createdAt }
-                    .take(200)
+                val merged = RepoLogic.mergeEvents(_state.value.events, fresh)
                 store.lastEventTs = maxOf(store.lastEventTs, merged.maxOfOrNull { it.createdAt } ?: 0L)
                 store.eventsCache = eventsToJson(merged)
 
@@ -534,7 +548,120 @@ class ParentRepository private constructor(private val app: Context) {
         }
     }
 
+    /* ------------------------------------- children, storage, one-device delete */
+
+    /**
+     * GET /v1/children: who is in the household and what the relay last saw (battery, lock state,
+     * last seen). This is the live answer; the status event in the log is only a snapshot of when
+     * the child last sent one.
+     */
+    suspend fun refreshChildren(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!store.registered || store.baseUrl.isBlank()) {
+            return@withContext fail("سجل الجهاز الأول")
+        }
+        try {
+            val res = api.children()
+            if (!res.ok) return@withContext fail("قراءة الأجهزة فشلت: ${res.message()}")
+            val devices = RepoLogic.parseChildren(res.json)
+            val child = devices.firstOrNull { it.id != store.deviceId && (it.role == null || it.role == "child") }
+            if (child != null) {
+                if (store.childDeviceId != child.id) store.childDeviceId = child.id
+                if (child.name != null) store.childName = child.name
+            }
+            _state.value = _state.value.copy(
+                children = devices,
+                childDeviceId = store.childDeviceId,
+                childName = store.childName,
+                battery = child?.battery ?: _state.value.battery,
+                locked = child?.locked ?: _state.value.locked
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة الأجهزة فشلت: ${e.message}")
+        }
+    }
+
+    /** GET /v1/storage: how much this household is using on the relay. */
+    suspend fun refreshStorage(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!store.registered || store.baseUrl.isBlank()) {
+            return@withContext fail("سجل الجهاز الأول")
+        }
+        try {
+            val res = api.storage()
+            if (!res.ok) return@withContext fail("قراءة التخزين فشلت: ${res.message()}")
+            val storage = RepoLogic.parseStorage(res.json)
+                ?: return@withContext fail("الخادم مرجعش أرقام تخزين")
+            _state.value = _state.value.copy(storage = storage)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة التخزين فشلت: ${e.message}")
+        }
+    }
+
+    /**
+     * DELETE /v1/device: removes one device and leaves the household standing. Deleting the child
+     * is the same as unpairing it (its photos must not stay on this phone); deleting this device
+     * ends the session and goes back to setup.
+     */
+    suspend fun deleteDevice(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز محدد")
+        if (!store.registered) return@withContext fail("سجل الجهاز الأول")
+        try {
+            val res = api.deleteDevice(deviceId)
+            if (!res.ok) return@withContext fail("حذف الجهاز فشل: ${res.message()}")
+            val remaining = _state.value.children.filterNot { it.id == deviceId }
+            when (deviceId) {
+                store.deviceId -> {
+                    stopSync()
+                    store.wipeRegistration()
+                    PhotoStore.clear(app)
+                    _state.value = RepoState(
+                        baseUrl = store.baseUrl,
+                        deviceName = store.deviceName,
+                        styleUrl = store.styleUrl,
+                        serviceEnabled = store.serviceEnabled,
+                        message = "الجهاز ده اتحذف من الخادم. سجّل من جديد."
+                    )
+                }
+                store.childDeviceId -> {
+                    store.clearPairing()
+                    PhotoStore.clear(app)
+                    _state.value = _state.value.copy(
+                        children = remaining,
+                        childDeviceId = null,
+                        pairCode = null,
+                        events = emptyList(),
+                        lastPhotoPath = null,
+                        message = "اتحذف جهاز الابنة وبياناته."
+                    )
+                }
+                else -> _state.value = _state.value.copy(
+                    children = remaining,
+                    message = "اتحذف الجهاز."
+                )
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("حذف الجهاز فشل: ${e.message}")
+        }
+    }
+
     /* ------------------------------------------------------------- internals */
+
+    /** The last attempt to read /v1/events worked. This is what the connection dot shows. */
+    private fun recordSyncSuccess() {
+        val now = System.currentTimeMillis()
+        val health = _state.value.sync.success(now)
+        _state.value = _state.value.copy(sync = health, socketConnected = true)
+    }
+
+    /** The last attempt failed; the reason is kept so the screen can say what actually happened. */
+    private fun recordSyncFailure(reason: String) {
+        val now = System.currentTimeMillis()
+        val health = _state.value.sync.failure(now, reason)
+        _state.value = _state.value.copy(sync = health, socketConnected = false)
+    }
+
 
     private fun derived(base: RepoState, events: List<AmEvent>): RepoState {
         val location = events.firstOrNull { it.type == "location" }
@@ -658,10 +785,15 @@ class ParentRepository private constructor(private val app: Context) {
         return event.copy(photoPath = path)
     }
 
+    /**
+     * Points the event at the photo that is already on this phone. It asks [PhotoStore] for the
+     * path instead of building one: the save side and this lookup used to disagree (filesDir vs
+     * cacheDir), so every saved photo disappeared from the log after a restart.
+     */
     private fun AmEvent.withLocalPhoto(context: Context): AmEvent {
         if (type != "photo") return this
-        val file = File(File(context.cacheDir, "photos"), "$id.jpg")
-        return if (file.exists()) copy(photoPath = file.absolutePath) else this
+        val file = PhotoStore.saved(context, id) ?: return this
+        return copy(photoPath = file.absolutePath)
     }
 
     companion object {
