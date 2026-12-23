@@ -1,5 +1,7 @@
 package com.amaan.parent.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,472 +11,716 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.Place
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.amaan.parent.data.ChildView
 import com.amaan.parent.data.ChildViews
-import com.amaan.parent.data.GeoPoint
 import com.amaan.parent.data.RepoState
-import java.util.Locale
+
+/* ------------------------------------------------------------------ palette */
+
+/** The design's own colours, taken from the approved screen. */
+object DesignColors {
+    val HeaderTop = Color(0xFF08243D)
+    val HeaderBottom = Color(0xFF0B5FA5)
+    val BannerStart = Color(0xFFE6F7EC)
+    val BannerEnd = Color(0xFFF3FCF6)
+    val BannerLine = Color(0xFFBFE8CF)
+    val GreenText = Color(0xFF1B6B3A)
+    val GreenPill = Color(0xFFCDEFD8)
+    val Navy = Color(0xFF0B2E4F)
+    val NavyButton = Color(0xFF0B2E4F)
+    val MutedText = Color(0xFF6B7A88)
+    val CardBorder = Color(0xFFE3E9F0)
+    val AlertWarn = Color(0xFFD32F2F)
+    val AlertInfo = Color(0xFF1565C0)
+    val PageBackground = Color(0xFFF2F6FA)
+}
 
 /**
- * The home screen: one household, several children, one selected child at a time.
+ * The home screen exactly as the approved design: a gradient header, one household banner, the
+ * children cards and the latest alerts. The map has its own tab now.
  *
- * Everything on it comes from the repository's real state — the relay's children list, the events
- * it returned, and the last sync result. Nothing here invents a value: a child with no data says
- * "لسه مفيش بيانات", and a failed sync says so instead of showing a green dot.
+ * Every value shown comes from [RepoState]: no invented batteries, no placeholder photos. A child
+ * with no data says so, and the banner reports the real sync state instead of a green "fine" that
+ * nothing backs.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     state: RepoState,
-    onCommand: (String) -> Unit,
-    onSetZone: (Double, Double, Int) -> Unit,
-    onClearZone: () -> Unit,
-    onUnpair: () -> Unit,
     onSelectChild: (String) -> Unit,
+    onOpenChild: (String) -> Unit,
     onOpenLog: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onPairNow: () -> Unit,
     onRefresh: () -> Unit,
-    onOpenPhoto: (String?) -> Unit
+    onOpenPhoto: (String?) -> Unit,
+    onAddChild: () -> Unit
 ) {
     val kids = remember(state.children, state.events, state.deviceId) {
         ChildViews.all(state.children, state.events, state.deviceId)
     }
-    val selected: ChildView? = kids.firstOrNull { it.id == state.selectedChildId } ?: kids.firstOrNull()
-
-    var recenter by remember { mutableStateOf(0) }
-    var zoneDialog by remember { mutableStateOf(false) }
-    var pendingCenter by remember { mutableStateOf<GeoPoint?>(null) }
-    var radius by remember(state.zoneRadiusM) { mutableStateOf(state.zoneRadiusM.toFloat()) }
-    var confirmUnpair by remember { mutableStateOf(false) }
-
-    val zone = if (state.zoneLat != null && state.zoneLon != null) {
-        ZoneOverlay(state.zoneLat, state.zoneLon, state.zoneRadiusM)
-    } else null
-
     val alerts = remember(state.events, kids) {
         state.events
-            .filter { it.type == "alert" }
+            .filter { it.type == "alert" || it.type == "photo" }
             .sortedByDescending { it.createdAt }
-            .take(3)
-            .map { event -> event to (kids.firstOrNull { it.id == event.deviceId }?.name ?: ChildViews.shortName(event.deviceId)) }
+            .take(4)
+            .map { event ->
+                event to (kids.firstOrNull { it.id == event.deviceId }?.name
+                    ?: ChildViews.shortName(event.deviceId))
+            }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ConnectionDot(state.sync.ok == true)
-                        Text("  أمان", fontWeight = FontWeight.Bold)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "تحديث")
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = "الإعدادات")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = true,
-                    onClick = { },
-                    icon = { Icon(Icons.Filled.Home, contentDescription = null) },
-                    label = { Text("الرئيسية") }
-                )
-                NavigationBarItem(
-                    selected = false,
-                    onClick = onOpenLog,
-                    icon = { Icon(Icons.Filled.Notifications, contentDescription = null) },
-                    label = { Text("السجل") }
-                )
-                NavigationBarItem(
-                    selected = false,
-                    onClick = onOpenLog,
-                    icon = { Icon(Icons.Filled.List, contentDescription = null) },
-                    label = { Text("التنبيهات") }
-                )
-                NavigationBarItem(
-                    selected = false,
-                    onClick = onOpenSettings,
-                    icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-                    label = { Text("الإعدادات") }
-                )
-            }
-        }
-    ) { inner ->
-        Column(
-            modifier = Modifier
-                .padding(inner)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // 1. The one honest status line: the last real sync, not a socket that does not exist.
-            if (state.sync.ok != true) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(
-                            if (state.sync.ok == false) "مفيش اتصال بالسيرفر" else "لسه ما اتزامنتش",
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            state.sync.lastError ?: "جرّب تحديث، ولو استمرت المشكلة اتأكد من رابط الخادم.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    }
-                }
-            }
-
-            // 2. Summary: how many children, when the last update was, how many alerts.
-            SectionCard(title = "ملخص الحالة") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatPill("الأبناء", kids.size.toString(), Modifier.weight(1f))
-                    StatPill(
-                        "آخر تحديث",
-                        selected?.lastSeenAt?.takeIf { it > 0 }?.let { relativeTime(it) } ?: "—",
-                        Modifier.weight(1f)
-                    )
-                    StatPill(
-                        "تنبيهات",
-                        kids.sumOf { it.alertCount }.toString(),
-                        Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // 3. One card per child, tap to switch.
-            if (kids.isEmpty()) {
-                SectionCard(title = "الأبناء") {
-                    Text(
-                        if (state.paired) "لسه ما وصلش أي طفل في البيت ده."
-                        else "مفيش جهاز ابنة مربوط لسه.",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = onPairNow) { Text("ربط جهاز") }
-                    }
-                }
-            } else {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(kids, key = { it.id }) { child ->
-                        ChildCard(child = child, selected = child.id == selected?.id) {
-                            onSelectChild(child.id)
-                        }
-                    }
-                }
-            }
-
-            // 4. The selected child in detail.
-            if (selected != null) {
-                SectionCard(title = "تفاصيل ${selected.name}") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatPill("البطارية", selected.battery?.let { "$it٪" } ?: "—", Modifier.weight(1f))
-                        StatPill(
-                            "القفل",
-                            when (selected.locked) {
-                                true -> "مقفول"
-                                false -> "مفتوح"
-                                null -> "—"
-                            },
-                            Modifier.weight(1f)
-                        )
-                        StatPill("آخر ظهور", selected.lastSeenAt.takeIf { it > 0 }?.let { relativeTime(it) } ?: "—", Modifier.weight(1f))
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatPill(
-                            "الموقع",
-                            selected.location?.let { point ->
-                                String.format(Locale.US, "%.4f، %.4f", point.lat, point.lon)
-                            } ?: "مفيش موقع",
-                            Modifier.weight(1f)
-                        )
-                        StatPill(
-                            "آخر موقع",
-                            selected.locationAt.takeIf { it > 0 }?.let { relativeTime(it) } ?: "—",
-                            Modifier.weight(1f)
-                        )
-                    }
-                    if (!selected.hasData) {
-                        Text(
-                            "لسه مفيش أي بيانات من الجهاز ده — اضغط «حالة» أو «موقع» وهاتوصل أول ما يرد.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // 5. Alerts, each one named after its child so nothing is attributed to the wrong phone.
-            SectionCard(title = "التنبيهات") {
-                if (alerts.isEmpty()) {
-                    Text("مفيش تنبيهات لسه.", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    alerts.forEach { (event, childName) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(eventDetail(event), style = MaterialTheme.typography.bodyMedium, maxLines = 2)
-                                Text(
-                                    childName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Text(
-                                relativeTime(eventTime(event)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    TextButton(onClick = onOpenLog) { Text("كل التنبيهات") }
-                }
-            }
-
-            // 6. The map for the selected child.
-            Box(modifier = Modifier.fillMaxWidth().height(240.dp)) {
-                AmaanMap(
-                    modifier = Modifier.fillMaxSize(),
-                    styleUrl = state.styleUrl,
-                    location = selected?.location,
-                    zone = zone,
-                    recenterSignal = recenter,
-                    onLongPress = { point ->
-                        pendingCenter = point
-                        zoneDialog = true
-                    }
-                )
-                if (selected?.location == null) {
-                    Surface(
-                        modifier = Modifier.align(Alignment.Center).padding(16.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        shadowElevation = 2.dp
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text("مفيش موقع لسه", fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "اضغط «موقع» عشان تطلب آخر موقع من الجهاز المختار.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                FloatingActionButton(
-                    onClick = { recenter += 1 },
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)
-                ) {
-                    Icon(Icons.Filled.LocationOn, contentDescription = "توسيط على آخر موقع")
-                }
-            }
-
-            // 7. Commands: always aimed at the selected child.
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("حالة", Icons.Filled.Info, Modifier.weight(1f)) { onCommand("status") }
-                    ActionButton("موقع", Icons.Filled.Place, Modifier.weight(1f)) { onCommand("location") }
-                    ActionButton("صورة", AmaanIcons.Camera, Modifier.weight(1f)) { onCommand("photo_back") }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("سيلفي", Icons.Filled.Face, Modifier.weight(1f)) { onCommand("photo_front") }
-                    ActionButton("نطاق", AmaanIcons.Zone, Modifier.weight(1f)) {
-                        pendingCenter = selected?.location
-                        radius = state.zoneRadiusM.toFloat()
-                        zoneDialog = true
-                    }
-                    ActionButton("إلغاء ربط", Icons.Filled.Close, Modifier.weight(1f), danger = true) {
-                        confirmUnpair = true
-                    }
-                }
-            }
-
-            if (selected?.lastPhotoPath != null) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
-                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        PhotoThumb(selected.lastPhotoPath, size = 64) { onOpenPhoto(selected.lastPhotoPath) }
-                        Column(modifier = Modifier.padding(start = 12.dp)) {
-                            Text("آخر صورة لـ${selected.name}", fontWeight = FontWeight.SemiBold)
-                            Text(
-                                relativeTime(selected.lastPhotoAt),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (zoneDialog) {
-        val center = pendingCenter ?: selected?.location
-        AlertDialog(
-            onDismissRequest = { zoneDialog = false },
-            title = { Text("نطاق الأمان") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "اضغط مطولاً على الخريطة لتحديد المركز، وبعدها اختار نصف القطر. النطاق بيتطبق على الجهاز المختار بس.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text("نصف القطر: ${radius.toInt()} متر", fontWeight = FontWeight.SemiBold)
-                    Slider(value = radius, onValueChange = { radius = it }, valueRange = 100f..2000f, steps = 18)
-                    Text(
-                        if (center == null) "مفيش مركز محدد."
-                        else String.format(Locale.US, "المركز: %.5f، %.5f", center.lat, center.lon),
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (center != null) onSetZone(center.lat, center.lon, radius.toInt())
-                        zoneDialog = false
-                    },
-                    enabled = center != null
-                ) { Text("تفعيل النطاق") }
-            },
-            dismissButton = {
-                Row {
-                    if (zone != null) {
-                        TextButton(onClick = {
-                            onClearZone()
-                            zoneDialog = false
-                        }) { Text("إلغاء النطاق") }
-                    }
-                    TextButton(onClick = { zoneDialog = false }) { Text("إغلاق") }
-                }
-            }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DesignColors.PageBackground)
+            .verticalScroll(rememberScrollState())
+    ) {
+        AmaanHeader(
+            alertCount = alerts.size,
+            deviceName = state.deviceName,
+            onOpenAlerts = onOpenLog,
+            onRefresh = onRefresh
         )
-    }
-
-    if (confirmUnpair && selected != null) {
-        AlertDialog(
-            onDismissRequest = { confirmUnpair = false },
-            title = { Text("إلغاء ربط ${selected.name}") },
-            text = {
-                Text(
-                    "هيتم إلغاء الجهاز ده على الخادم، وأوامره المعلقة هتتلغي، وصوره المحفوظة على الموبايل ده هتتمسح. الأبناء التانيين وبياناتهم ما هيتلمسوش."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmUnpair = false
-                    onUnpair()
-                }) { Text("ألغِ ربط الجهاز") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmUnpair = false }) { Text("رجوع") }
-            }
+        HouseholdBanner(
+            state = state,
+            childCount = kids.size
         )
+        ChildrenSection(
+            kids = kids,
+            selectedId = state.selectedChildId,
+            onSelect = onSelectChild,
+            onOpen = onOpenChild,
+            onAddChild = onAddChild
+        )
+        AlertsSection(
+            alerts = alerts,
+            onOpenAll = onOpenLog,
+            onOpenPhoto = onOpenPhoto
+        )
+        Box(Modifier.height(12.dp))
     }
 }
 
-/** One child, as a card you can tap to make active. No invented values: missing means "—". */
+/* ------------------------------------------------------------------- header */
+
 @Composable
-private fun ChildCard(child: ChildView, selected: Boolean, onClick: () -> Unit) {
-    val container = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-    Card(
-        modifier = Modifier.size(width = 150.dp, height = 96.dp),
-        colors = CardDefaults.cardColors(containerColor = container),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (selected) 3.dp else 1.dp)
+private fun AmaanHeader(
+    alertCount: Int,
+    deviceName: String,
+    onOpenAlerts: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(DesignColors.HeaderTop, DesignColors.HeaderBottom)
+                )
+            )
+            .padding(start = 18.dp, end = 18.dp, top = 22.dp, bottom = 26.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(10.dp)
-                .then(Modifier),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ConnectionDot(child.online == true || child.lastSeenAt > 0)
-                Text(
-                    "  ${child.name}",
-                    fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1
+            // Right side: the mark and the name.
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF123A5C)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        AmaanIcons.Shield,
+                        contentDescription = null,
+                        tint = Color(0xFFE8C77B),
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+                Column(modifier = Modifier.padding(start = 10.dp)) {
+                    Text("أمان", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text("Amaan", color = Color(0xFFCFE3F5), fontSize = 13.sp)
+                    Text("معاً.. لأمان أكبر", color = Color(0xFFA9C9E4), fontSize = 11.sp)
+                }
+            }
+
+            // Left side: the bell with its badge, and the account avatar.
+            Box {
+                IconButtonBox(onClick = onOpenAlerts) {
+                    Icon(Icons.Filled.Notifications, contentDescription = "التنبيهات", tint = Color.White)
+                }
+                if (alertCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 2.dp, end = 2.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFE53935)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("$alertCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable { onRefresh() },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFDCE9F6)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        initials(deviceName),
+                        color = DesignColors.Navy,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = Color(0xFFCFE3F5),
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Text(
-                "بطارية: ${child.battery?.let { "$it٪" } ?: "—"}",
-                style = MaterialTheme.typography.labelSmall
-            )
-            Text(
-                child.lastSeenAt.takeIf { it > 0 }?.let { "آخر ظهور ${relativeTime(it)}" } ?: "لسه مفيش بيانات",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-            TextButton(onClick = onClick) {
-                Text(if (selected) "مختار" else "اختار", style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
+@Composable
+private fun IconButtonBox(onClick: () -> Unit, content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color(0x22FFFFFF))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) { content() }
+}
+
+/* ------------------------------------------------------- household banner */
+
+@Composable
+private fun HouseholdBanner(state: RepoState, childCount: Int) {
+    val healthy = state.sync.ok == true
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = Color.White,
+        shadowElevation = 2.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(DesignColors.BannerStart, DesignColors.BannerEnd)
+                    )
+                )
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (healthy) Color(0xFFCDEFD8) else Color(0xFFFFE0E0)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    AmaanIcons.Check,
+                    contentDescription = null,
+                    tint = if (healthy) DesignColors.GreenText else DesignColors.AlertWarn,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(
+                    when {
+                        childCount == 0 -> "مفيش أجهزة مربوطة"
+                        healthy -> "جميع الأجهزة بحالة جيدة"
+                        else -> "مفيش اتصال بالسيرفر"
+                    },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    color = DesignColors.Navy
+                )
+                Text(
+                    when {
+                        childCount == 0 -> "اربط جهاز ابنك عشان الحماية تبدأ"
+                        healthy -> "حمايتك وأسرتك في أمان"
+                        else -> state.sync.lastError ?: "جرّب تحديث"
+                    },
+                    fontSize = 12.sp,
+                    color = DesignColors.MutedText
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (healthy) DesignColors.GreenPill else Color(0xFFFFE3E3)
+            ) {
+                Text(
+                    if (healthy) "مستقرة" else "متوقفة",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (healthy) DesignColors.GreenText else DesignColors.AlertWarn
+                )
             }
         }
+    }
+}
+
+/* ---------------------------------------------------------- children area */
+
+@Composable
+private fun ChildrenSection(
+    kids: List<ChildView>,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+    onOpen: (String) -> Unit,
+    onAddChild: () -> Unit
+) {
+    SectionTitle(text = "أبناؤنا", icon = Icons.Filled.Person)
+    if (kids.isEmpty()) {
+        EmptyCard(
+            title = "لسه مفيش أبناء مربوطين",
+            body = "اربط جهاز ابنك عشان تبدأ المتابعة: هنولّد رمز، تكتبه في تطبيق الطفل على موبايله.",
+            actionLabel = "إضافة طفل",
+            onAction = onAddChild
+        )
+        return
+    }
+    Column(
+        modifier = Modifier.padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        kids.forEach { child ->
+            ChildCard(
+                child = child,
+                selected = child.id == selectedId,
+                onSelect = { onSelect(child.id) },
+                onOpen = { onOpen(child.id) }
+            )
+        }
+        AddChildButton(onAddChild)
+    }
+}
+
+/** The one obvious way to add another child, on every screen that lists children. */
+@Composable
+fun AddChildButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth().clickable { onClick() },
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFFE8F0F8),
+        border = androidx.compose.foundation.BorderStroke(1.dp, DesignColors.HeaderBottom)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "+  إضافة طفل",
+                color = DesignColors.HeaderBottom,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChildCard(
+    child: ChildView,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onOpen: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onSelect() },
+        shape = RoundedCornerShape(20.dp),
+        color = Color.White,
+        border = androidx.compose.foundation.BorderStroke(
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) DesignColors.HeaderBottom else DesignColors.CardBorder
+        ),
+        shadowElevation = if (selected) 4.dp else 1.dp
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // Initials only: the design's child photo is not something we can invent.
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFDCE9F6)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        initials(child.name),
+                        color = DesignColors.Navy,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                }
+                Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text(child.name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = DesignColors.Navy)
+                    Text("جهاز الطفل المرتبط", fontSize = 11.sp, color = DesignColors.MutedText)
+                }
+                StatusPill(online = child.lastSeenAt > 0)
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp)
+                    .height(1.dp)
+                    .background(DesignColors.CardBorder)
+            )
+
+            Row(modifier = Modifier.fillMaxWidth()) {
+                ChildStat(
+                    label = "البطارية",
+                    value = child.battery?.let { "$it٪" } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                StatDivider()
+                ChildStat(
+                    label = "الموقع",
+                    value = child.location?.let { "آخر موقع" } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                StatDivider()
+                ChildStat(
+                    label = "آخر تحديث",
+                    value = child.lastSeenAt.takeIf { it > 0 }?.let { relativeTime(it) } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+                    .clickable { onOpen() },
+                shape = RoundedCornerShape(14.dp),
+                color = DesignColors.NavyButton
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 11.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.LocationOn,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "  عرض التفاصيل",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChildStat(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = DesignColors.Navy, maxLines = 1)
+        Text(label, fontSize = 10.sp, color = DesignColors.MutedText, maxLines = 1)
+    }
+}
+
+@Composable
+private fun StatDivider() {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .height(30.dp)
+            .background(DesignColors.CardBorder)
+            .size(width = 1.dp, height = 30.dp)
+    )
+}
+
+@Composable
+private fun StatusPill(online: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = if (online) DesignColors.GreenPill else Color(0xFFECEFF3)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (online) DesignColors.GreenText else DesignColors.MutedText)
+            )
+            Text(
+                if (online) "  متصل" else "  غير متصل",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (online) DesignColors.GreenText else DesignColors.MutedText
+            )
+        }
+    }
+}
+
+/* ------------------------------------------------------------- alert list */
+
+@Composable
+private fun AlertsSection(
+    alerts: List<Pair<com.amaan.parent.data.AmEvent, String>>,
+    onOpenAll: () -> Unit,
+    onOpenPhoto: (String?) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("آخر التنبيهات", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = DesignColors.Navy, modifier = Modifier.weight(1f))
+        TextButton(onClick = onOpenAll) {
+            Text("عرض الكل", fontSize = 12.sp, color = DesignColors.HeaderBottom)
+            Icon(Icons.Filled.KeyboardArrowLeft, contentDescription = null, tint = DesignColors.HeaderBottom, modifier = Modifier.size(16.dp))
+        }
+    }
+    if (alerts.isEmpty()) {
+        EmptyCard(
+            title = "مفيش تنبيهات لسه",
+            body = "أي تنبيه أو صورة من جهاز ابنك هتظهر هنا باسمه."
+        )
+        return
+    }
+    Column(
+        modifier = Modifier.padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        alerts.forEach { (event, childName) ->
+            AlertRow(event = event, childName = childName, onOpen = { onOpenPhoto(event.photoPath) })
+        }
+    }
+}
+
+@Composable
+private fun AlertRow(
+    event: com.amaan.parent.data.AmEvent,
+    childName: String,
+    onOpen: () -> Unit
+) {
+    val danger = event.type == "alert"
+    Surface(
+        modifier = Modifier.fillMaxWidth().clickable { onOpen() },
+        shape = RoundedCornerShape(16.dp),
+        color = if (danger) Color(0xFFFFF6F5) else Color(0xFFF4F8FD),
+        border = androidx.compose.foundation.BorderStroke(1.dp, DesignColors.CardBorder)
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PhotoThumb(event.photoPath, size = 46)
+            Column(modifier = Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                Text(
+                    eventDetail(event),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    color = DesignColors.Navy,
+                    maxLines = 2
+                )
+                Text(
+                    "$childName • ${relativeTime(eventTime(event))}",
+                    fontSize = 11.sp,
+                    color = DesignColors.MutedText
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(if (danger) DesignColors.AlertWarn else DesignColors.AlertInfo),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (danger) Icons.Filled.Warning else Icons.Filled.List,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------ shared bits */
+
+@Composable
+private fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = DesignColors.Navy, modifier = Modifier.weight(1f))
+        Icon(icon, contentDescription = null, tint = DesignColors.HeaderBottom, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun EmptyCard(
+    title: String,
+    body: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = Color.White,
+        border = androidx.compose.foundation.BorderStroke(1.dp, DesignColors.CardBorder)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 26.dp, horizontal = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFEDF3F9)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.Person, contentDescription = null, tint = DesignColors.HeaderBottom, modifier = Modifier.size(24.dp))
+            }
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = DesignColors.Navy, modifier = Modifier.padding(top = 10.dp))
+            Text(
+                body,
+                fontSize = 12.sp,
+                color = DesignColors.MutedText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            if (actionLabel != null && onAction != null) {
+                Surface(
+                    modifier = Modifier.padding(top = 12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = DesignColors.Navy
+                ) {
+                    TextButton(onClick = onAction) {
+                        Text(actionLabel, color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Two letters at most, from the first two words of a name. */
+internal fun initials(name: String): String {
+    val parts = name.trim().split(" ").filter { it.isNotBlank() }
+    val letters = parts.take(2).mapNotNull { it.firstOrNull() }.joinToString("")
+    return letters.ifBlank { "؟" }
+}
+
+/**
+ * The children tab: the same cards as the home screen, with nothing else competing for attention.
+ * This is where the "add a child" button will live.
+ */
+@Composable
+fun ChildrenTab(
+    state: RepoState,
+    onSelectChild: (String) -> Unit,
+    onOpenChild: (String) -> Unit,
+    onAddChild: () -> Unit
+) {
+    val kids = remember(state.children, state.events, state.deviceId) {
+        ChildViews.all(state.children, state.events, state.deviceId)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DesignColors.PageBackground)
+            .verticalScroll(rememberScrollState())
+    ) {
+        SectionTitle(text = "أبناؤنا", icon = Icons.Filled.Person)
+        if (kids.isEmpty()) {
+            EmptyCard(
+                title = "لسه مفيش أبناء مربوطين",
+                body = "اربط جهاز ابنك عشان تبدأ المتابعة: هنولّد رمز، تكتبه في تطبيق الطفل على موبايله.",
+                actionLabel = "إضافة طفل",
+                onAction = onAddChild
+            )
+        } else {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                kids.forEach { child ->
+                    ChildCard(
+                        child = child,
+                        selected = child.id == state.selectedChildId,
+                        onSelect = { onSelectChild(child.id) },
+                        onOpen = { onOpenChild(child.id) }
+                    )
+                }
+                AddChildButton(onAddChild)
+            }
+        }
+        Box(Modifier.height(12.dp))
     }
 }
