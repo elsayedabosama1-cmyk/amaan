@@ -20,6 +20,8 @@ data class RepoState(
     val socketConnected: Boolean = false,
     val sync: SyncHealth = SyncHealth(),
     val children: List<RepoLogic.Child> = emptyList(),
+    /** Which child every card, command and photo on the screen belongs to. */
+    val selectedChildId: String? = null,
     val storage: RepoLogic.Storage? = null,
     val location: GeoPoint? = null,
     val locationAt: Long = 0L,
