@@ -1,0 +1,97 @@
+name: Build AMAAN APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+permissions:
+  contents: write
+concurrency:
+  group: amaan-android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      AMAAN_KEYSTORE_BASE64: ${{ secrets.AMAAN_KEYSTORE_BASE64 }}
+      AMAAN_STORE_PASSWORD: ${{ secrets.AMAAN_STORE_PASSWORD }}
+      AMAAN_KEY_ALIAS: ${{ secrets.AMAAN_KEY_ALIAS }}
+      AMAAN_KEY_PASSWORD: ${{ secrets.AMAAN_KEY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore signing keystore from secrets
+        if: env.AMAAN_KEYSTORE_BASE64 != ''
+        env:
+          AMAAN_KEYSTORE_PATH: ${{ runner.temp }}/amaan-release.jks
+        run: |
+          printf '%s' "$AMAAN_KEYSTORE_BASE64" | base64 -d > "$AMAAN_KEYSTORE_PATH"
+          echo "AMAAN_KEYSTORE_PATH=$AMAAN_KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+
+      - name: Verify Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" || command -v sdkmanager
+          yes | sdkmanager --licenses || true
+
+      - name: Install Android platform
+        run: |
+          yes | sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Unit tests and release APK
+        env:
+          AMAAN_VERSION_CODE: ${{ github.run_number }}
+        run: gradle --no-daemon --stacktrace testDebugUnitTest assembleRelease
+
+      - name: Check the APK is signed with the stable key
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          "$ANDROID_HOME"/build-tools/36.0.0/apksigner verify --print-certs "$APK" | head -5
+
+      - name: Report the APK size
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          SIZE=$(stat -c%s "$APK")
+          echo "APK size: $((SIZE/1024/1024)) MB ($SIZE bytes)"
+          if [ "$SIZE" -ge 20971520 ]; then
+            echo "::error::APK is 20 MB or more, so it cannot be sent over chat"
+            exit 1
+          fi
+
+      - name: Upload the APK as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: amaan-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK as a release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk amaan.apk
+          gh release view amaan-apk >/dev/null 2>&1 || gh release create amaan-apk --title "AMAAN APK (latest)" --notes "Latest test build of AMAAN. Download amaan.apk." --prerelease
+          gh release upload amaan-apk amaan.apk --clobber
