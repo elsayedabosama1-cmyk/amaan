@@ -234,7 +234,10 @@ fun RootScreen(repo: ParentRepository) {
                         photoPath = path
                         route = "photo"
                     },
-                    onAddChild = { route = "addchild" }
+                    onAddChild = { route = "addchild" },
+                    onAvatarPicked = { bytes, target ->
+                        scope.launch { repo.setAvatar(bytes, target) }
+                    }
                 )
             }
         }
