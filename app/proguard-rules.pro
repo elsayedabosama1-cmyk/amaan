@@ -1,0 +1,5 @@
+-keep class org.maplibre.** { *; }
+-dontwarn org.maplibre.**
+-keep class okhttp3.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
