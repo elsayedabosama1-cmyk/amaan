@@ -48,6 +48,11 @@ object PhotoStore {
         runCatching { dir(context).listFiles()?.forEach { it.delete() } }
     }
 
+    /** Deletes one saved photo, used when a single child is unpaired or removed. */
+    fun delete(path: String?): Boolean = runCatching {
+        if (path == null) false else File(path).delete()
+    }.getOrDefault(false)
+
     fun exists(path: String?): Boolean = path != null && File(path).let { it.exists() && it.length() > 0 }
 
     /** Copies the saved JPEG into the phone's gallery (Pictures/Amaan). Returns false on failure. */
