@@ -642,6 +642,81 @@ class ParentRepository private constructor(private val app: Context) {
         }
 
     /**
+     * GET /v1/apps for the selected child: the apps that child's phone reported. Nothing is invented
+     * when the list is empty — the screen says the phone has not uploaded one yet.
+     */
+    suspend fun refreshApps(): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+        try {
+            val res = api.apps(child)
+            if (!res.ok) return@withContext fail("قراءة تطبيقات الموبايل فشلت: ${res.message()}")
+            _state.value = _state.value.copy(
+                apps = BlockLogic.parseApps(res.json),
+                appsAt = res.json?.optLong("updated_at", 0L) ?: 0L
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة تطبيقات الموبايل فشلت: ${e.message}")
+        }
+    }
+
+    /** GET /v1/commands for the selected child, so the screen knows what is blocked right now. */
+    suspend fun refreshBlockCommands(): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+        try {
+            val res = api.commands(child)
+            if (!res.ok) return@withContext fail("قراءة أوامر الحجب فشلت: ${res.message()}")
+            _state.value = _state.value.copy(blockCommands = BlockLogic.parseCommands(res.json))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة أوامر الحجب فشلت: ${e.message}")
+        }
+    }
+
+    /**
+     * Blocks one app for a duration. A null [minutes] means "until the parent lifts it", which is the
+     * only case the phone cannot end by itself, so the screen always offers the unblock for it.
+     */
+    suspend fun blockApp(packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        try {
+            val until = BlockLogic.untilFor(minutes, System.currentTimeMillis())
+            val res = api.blockCommand(BlockLogic.blockBody(child, packageName, until))
+            if (!res.ok) return@withContext fail(blockError(res))
+            refreshBlockCommands()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إرسال أمر الحجب فشل: ${e.message}")
+        }
+    }
+
+    /** Lifts a block now. The relay cancels a pending block for the same app before it is delivered. */
+    suspend fun unblockApp(packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        try {
+            val res = api.blockCommand(BlockLogic.unblockBody(child, packageName))
+            if (!res.ok) return@withContext fail(blockError(res))
+            refreshBlockCommands()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إلغاء الحجب فشل: ${e.message}")
+        }
+    }
+
+    /** The relay's refusal, said in a way the parent can act on. */
+    private fun blockError(res: AmaanApi.Res): String {
+        val reason = res.json?.optString("error").orEmpty()
+        val detail = BlockLogic.reasonLabel(reason)
+        return if (detail == reason) "أمر الحجب اترفض: ${res.message()}" else "أمر الحجب اترفض: $detail"
+    }
+
+    /**
      * GET /v1/protection: the protection state of every child, and the changes the relay recorded.
      *
      * The relay decides the state; this only stores the answer and turns each *new* change into one
