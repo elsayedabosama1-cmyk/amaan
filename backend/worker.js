@@ -23,6 +23,37 @@ const MAX_PHOTOS_PER_HOUSEHOLD = 60;
 // An avatar is downscaled to 512x512 JPEG on the phone before it is sent; this is the hard ceiling
 // the relay enforces regardless of what the phone claims to have done.
 const MAX_AVATAR_BYTES = 150 * 1024;
+
+/* ---------------------------------------------------------------- protection state */
+/**
+ * How long a child may stay silent before the parent stops being told the device is protected.
+ *
+ * The child sends a status/location event every 30 minutes by default (15, 30 or 60 are the options
+ * its settings offer). 90 minutes is one missed beat at the slowest setting plus a margin: silence
+ * inside that window is a normal gap, not a problem. Past it the device is not reaching the relay,
+ * and past a day of silence the protection component itself is gone or permanently off.
+ *
+ * These two numbers are the only place the thresholds live. The parent app never computes the state
+ * itself: it draws what the relay reports, so the screen cannot disagree with the server.
+ */
+const PROTECTED_WINDOW_MS = 90 * 60 * 1000;
+const STOPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The state of one device, from the last moment it was heard and the current time.
+ *
+ * "paused" is deliberately not called "deleted": a phone with no internet, a child who switched the
+ * device off, and a removed app all look the same from here, and claiming the worst one would be a
+ * lie the parent might act on.
+ */
+function protectionOf(lastSeenMs, nowMs) {
+  const seen = Number(lastSeenMs || 0);
+  if (!seen) return { state: "stopped", reason: "never_seen" };
+  const age = Math.max(0, nowMs - seen);
+  if (age <= PROTECTED_WINDOW_MS) return { state: "protected", reason: "recent" };
+  if (age <= STOPPED_WINDOW_MS) return { state: "paused", reason: "silent" };
+  return { state: "stopped", reason: "long_silence" };
+}
 const MAX_PHOTO_BYTES_PER_HOUSEHOLD = 16 * 1024 * 1024;
 const RATE_LIMIT_PER_MINUTE = 120;
 
@@ -420,6 +451,8 @@ async function handleRequest(request, env, ctx) {
         return await listCommands(env, device, url);
       case "/v1/command/state":
         return await reportCommandState(env, device, bodyBytes);
+      case "/v1/protection":
+        return await protectionStatus(env, device);
       case "/v1/children":
         return await listChildren(env, device);
       case "/v1/events":
@@ -1064,6 +1097,70 @@ async function sendPhoto(env, device, url) {
   });
 }
 
+
+/* -------------------------------------------------------------- protection status */
+
+/**
+ * The protection state of every child in the household, plus the transitions that actually happened.
+ *
+ * Transitions are written here, lazily, because the free plan has no cron: each time a parent asks,
+ * the state is recomputed and a row is added only when it differs from the last one recorded. That
+ * one rule is what makes an alert fire once per real change instead of on every poll.
+ */
+async function protectionStatus(env, device) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ now: nowMs(), children: [], alerts: [] }, 200);
+  const now = nowMs();
+  const rows = await env.DB.prepare(
+    "SELECT d.id, d.name, s.ts AS status_ts, " +
+      "(SELECT MAX(ts) FROM events e WHERE e.device_id = d.id) AS last_event_ts, " +
+      "(SELECT ts FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS loc_ts, " +
+      "(SELECT lat FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS lat, " +
+      "(SELECT lon FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS lon " +
+      "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id " +
+      "WHERE d.household_id = ? AND d.role = 'child' AND d.revoked_at IS NULL",
+  ).bind(device.household_id).all();
+
+  const children = [];
+  for (const r of rows.results || []) {
+    const lastSeen = Number(r.status_ts || r.last_event_ts || 0) || null;
+    const info = protectionOf(lastSeen, now);
+    const last = await env.DB.prepare(
+      "SELECT state FROM protection_events WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
+    ).bind(r.id).first();
+    const prevState = last ? last.state : null;
+    if (prevState !== info.state) {
+      await env.DB.prepare(
+        "INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(newId("prot"), device.household_id, r.id, info.state, prevState, now).run();
+    }
+    children.push({
+      device_id: r.id,
+      name: r.name || "جهاز",
+      state: info.state,
+      reason: info.reason,
+      last_seen: lastSeen,
+      last_location: r.lat === null || r.lon === null ? null : { lat: r.lat, lon: r.lon, ts: Number(r.loc_ts) },
+    });
+  }
+
+  const alerts = await env.DB.prepare(
+    "SELECT id, device_id, state, prev_state, ts FROM protection_events " +
+      "WHERE household_id = ? ORDER BY ts DESC LIMIT 50",
+  ).bind(device.household_id).all();
+
+  return json({
+    now,
+    children,
+    alerts: (alerts.results || []).map((a) => ({
+      id: a.id,
+      device_id: a.device_id,
+      state: a.state,
+      from: a.prev_state || null,
+      ts: Number(a.ts),
+    })),
+  }, 200);
+}
 
 /* ------------------------------------------------------------------ avatars */
 
@@ -1717,4 +1814,3 @@ async function parentSocket(request, env) {
   }
   return new Response(null, { status: 101, webSocket: client });
 }
-
