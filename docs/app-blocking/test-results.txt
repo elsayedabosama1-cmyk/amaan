@@ -1,0 +1,230 @@
+(node:2114) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+  ok   parent registers
+  ok   parent re-register is 409
+  ok   child registers
+  ok   replay of a used nonce is refused
+  ok   unknown code is bad_code
+  ok   replayed nonce refused on claim
+  ok   stale timestamp refused
+  ok   parent gets a pairing code
+  ok   child claims the code
+  ok   code cannot be used twice
+  ok   parent queues a command
+  ok   child gets the command
+  ok   child acks it
+  ok   queue is empty after the ack
+  ok   status event is 201
+  ok   location event is 201
+  ok   parent sees the child with battery
+  ok   parent sees the events
+  ok   status event carries battery flattened
+  ok   status event carries locked flattened
+  ok   location event carries lat flattened
+  ok   location event carries lon and accuracy flattened
+  ok   nested payload object is still there
+  ok   the stored ts is not overwritten by the device clock
+  ok   photo upload is 201
+  ok   parent fetches the photo bytes
+  ok   other household sees no children
+  ok   other household cannot read the photo
+  ok   other household cannot command the child
+  ok   child uploads its app list
+  ok   a second upload replaces the list
+  ok   parent reads the child's app list
+  ok   another household cannot read the app list
+  ok   a parent cannot upload an app list
+  ok   a malformed package is refused
+  ok   parent queues a block
+  ok   the block starts pending
+  ok   nothing is shown active before the phone confirms
+  ok   blocking an app the phone never reported is refused
+  ok   a block whose time already passed is refused
+  ok   child receives the block
+  ok   phone reports received
+  ok   parent sees received, still not active
+  ok   phone acks the block as active
+  ok   parent now sees active
+  ok   phone reports expiry
+  ok   parent sees expired
+  ok   expired cannot go back to active
+  ok   child receives the second block
+  ok   parent queues an unblock
+  ok   child receives the unblock
+  ok   the unblock cancels the block it lifts
+  ok   a child from another household cannot report a state
+  ok   a parent cannot report a state at all
+  ok   another household cannot read the commands
+  ok   another household cannot queue a block
+  ok   protected package is refused: com.android.dialer
+  ok   protected package is refused: com.android.emergency
+  ok   protected package is refused: com.android.systemui
+  ok   protected package is refused: com.amaan.app
+  ok   protected package is refused: com.android.settings
+  ok   the command carries the app label the phone reported
+  ok   issued time is recorded
+  ok   applied_at is empty until the phone confirms
+  ok   the audited block reaches the phone
+  ok   applied_at is filled once the phone confirms
+  ok   the audit log records the block being issued
+  ok   the audit log records the block being applied
+  ok   the audit row names the app and the command
+  ok   uninstalling the app closes its block with a reason
+  ok   the unblock is queued
+  ok   the undelivered block is cancelled by the unblock
+  ok   the phone is handed the unblock, never the cancelled block
+  ok   an old-style command still queues
+  ok   the old-style command is served
+  ok   the old-style ack still works
+  ok   account delete succeeds
+  ok   deleted device is refused
+  ok   ws: unsigned handshake is refused
+  ok   ws: bad signature is refused
+  ok   ws: parent device cannot open the child socket
+  ok   ws: a signed handshake is accepted (101)
+  ok   ws: the accepted handshake consumed its nonce
+  ok   pairing: two simultaneous claims, exactly one wins
+  ok   pairing: exactly one binding row exists
+  ok   pairing: two children racing, one child lands in the household
+  ok   ack: two simultaneous acks change the row exactly once
+  ok   acl: child cannot queue commands
+  ok   acl: child cannot list children
+  ok   acl: child cannot read household events
+  ok   acl: child cannot read household info
+  ok   acl: child cannot delete the household
+  ok   acl: parent cannot poll the child command queue
+  ok   acl: parent cannot post child events
+  ok   acl: an unregistered device is refused
+  ok   acl: a revoked device is refused
+  ok   replay: the same signed request twice is refused the second time
+  ok   acl: a signature from another device does not authenticate
+  ok   isolation: another household sees none of household A's events
+  ok   isolation: household info names only its own household
+  ok   isolation: another household cannot ack this household's command
+  ok   photos: a photo over the limit is refused with 413
+  ok   photos: an empty photo is refused
+  ok   photos: the stored bytes come back byte for byte
+  ok   photos: the kind header survives the round trip
+  ok   photos: fetching marks the photo as fetched
+  ok   photos: a child device cannot fetch photos
+  ok   deletion: the household has data before deleting
+  ok   deletion: the call succeeds
+  ok   deletion: every table is empty for that household
+  ok   deletion: the parent device no longer authenticates
+  ok   deletion: the child device no longer authenticates
+  ok   events: a timestamp a year ahead is clamped to now (+5 min at most)
+  ok   revoke: the parent can revoke its own child
+  ok   revoke: the revoked child is refused from then on
+  ok   revoke: revoking twice is not an error
+  ok   revoke: another household's child cannot be revoked
+  ok   revoke: a child cannot revoke anything
+  ok   revoke: a revoked device cannot be given new commands
+  ok   signature: a path-only signature does not cover a query string
+  ok   pruning: a stale nonce and an old rate-limit bucket are removed
+  ok   pruning: the nonce of the request itself is kept
+  ok   signature: a DER-encoded signature is accepted too
+  ok   signature: bytes that only look like DER are refused
+  ok   query: keys are sorted before signing, so any wire order is accepted
+  ok   query: an unsorted signed string is refused
+  ok   query: a space is signed as %20
+  ok   query: the form-encoded + is not the same string
+  ok   query: an empty value is refused
+  ok   query: a repeated key is refused
+  ok   query: an empty key is refused
+  ok   query: more than ten pairs is refused
+  ok   query: a plain one-pair query still works
+  ok   unbind: succeeds
+  ok   unbind: is written to the audit log
+  ok   unbind: is written to the household events
+  ok   unbind: the binding is marked revoked, not deleted
+  ok   unbind: the device's own data is kept
+  ok   unbind: the device's photos are kept
+  ok   delete: the device's data is erased
+  ok   delete: every row of that device is gone
+  ok   delete: its photo rows are gone with the rest
+  ok   delete: the household and the sibling survive
+  ok   delete: is written to the audit log
+  ok   delete: another household cannot delete this device
+  ok   retention: a 31-day-old location is deleted
+  ok   retention: a 3-day-old location is kept
+  ok   retention: a 91-day-old event is deleted and a 5-day-old one kept
+  ok   retention: audit rows remain for active accounts until account deletion
+  ok   retention: an acked command past 30 days is deleted, an unacked one is kept
+  ok   retention: an expired pairing code is deleted, a valid one kept
+  ok   retention: old and fetched photos are deleted, while a fresh un-fetched photo is kept
+  ok   retention: every table records what it deleted
+  ok   photos: the row carries the bytes and the raw size
+  ok   photos: the upload answers with what is left of the quota
+  ok   photos: the parent gets the exact bytes back
+  ok   photos: another household cannot read it
+  ok   quota: the 61st photo in a household is refused by count
+  ok   quota: a photo that would pass the byte budget is refused by size
+  ok   storage: the parent gets per-table counts and its own photo usage
+  ok   storage: a child cannot read the counter
+  ok   quota: ten simultaneous uploads cannot cross the 60-photo ceiling
+  ok   quota: every refusal names the reason, the limit and the usage
+  ok   quota: simultaneous uploads cannot cross the 16 MB ceiling
+  ok   quota: the byte refusal names bytes, not count
+  ok   storage: a fresh household sees zero photos and zero events, not the other household's
+  ok   storage: the household id it reports is its own
+  ok   storage: the household that does have data sees exactly its own
+  ok   health: answers 200 and reports the database as reachable
+  ok   health: a broken database is reported as 503, not a cheerful 200
+  ok   lazy: a request with no previous sweep runs it, and the response is still a healthy 200
+  ok   lazy: two more requests inside the same 24h do not sweep again
+  ok   lazy: once 24h have passed, the next request sweeps again
+  ok   lazy: five concurrent requests sweep once, not five times
+  ok   compat: pair/start answers 201 with code, expires_at in seconds and ttl_seconds
+  ok   compat: a child claims the code from pair/start
+  ok   compat: command with the old body (no device_id) answers 201 {id, status:queued, type, payload, expires_at, pushed}
+  ok   compat: an unknown command type answers 400 bad_type
+  ok   compat: household carries both children[] and the old devices[]
+  ok   compat: the old /v1/photo/<id> path still answers 410 photos_are_live_only
+  ok   compat: revoke answers 200 {revoked:<id>}
+  ok   compat: the revoked child is refused afterwards
+  ok   compat: revoking another household's device answers 403 not_same_household
+  ok   two children: the first child claims the code
+  ok   two children: a second child claims its own code in the same household
+  ok   two children: /v1/children lists both of them
+  ok   two children: each child keeps its own battery and lock state
+  ok   two children: both children's events arrive, each stamped with its own device_id
+  ok   two children: a command names one child
+  ok   two children: only the targeted child receives the command
+  ok   two children: /v1/household lists both
+  ok   avatar: a parent sets a child's picture and gets its hash back
+  ok   avatar: the parent fetches the same bytes back
+  ok   avatar: the app that already has this picture gets 304 and no bytes
+  ok   avatar: replacing it gives a new hash
+  ok   avatar: a replacement leaves one row, so the old bytes are gone
+  ok   avatar: anything over 150 KB is refused with 413
+  ok   avatar: a body that is not a JPEG is refused
+  ok   avatar: /v1/children carries the picture hash so the app knows when to refetch
+  ok   avatar: a child cannot change a sibling's picture
+  ok   avatar: a child can still set its own picture
+  ok   avatar: another household cannot touch this child's picture
+  ok   avatar: deleting the device removes its picture too
+  ok   account: the household has avatars before deletion
+  ok   account: the household has photos and events before deletion
+  ok   account: deletion succeeds
+  ok   account: no avatars row is left
+  ok   account: no photos row is left
+  ok   account: no events row is left
+  ok   account: no commands row is left
+  ok   account: no locations row is left
+  ok   account: no device_status row is left
+  ok   account: no safe_zones row is left
+  ok   account: no pair_codes row is left
+  ok   account: no device_bindings row is left
+  ok   account: no audit_log row is left
+  ok   account: no device_keys row is left for a deleted device
+  ok   account: no device_keys row is left for a deleted device
+  ok   account: no nonces row is left for a deleted device
+  ok   account: no nonces row is left for a deleted device
+  ok   account: no rate_limits row is left for a deleted device
+  ok   account: no rate_limits row is left for a deleted device
+  ok   account: no avatars row is left for a deleted device
+  ok   account: no avatars row is left for a deleted device
+  ok   account: the household row itself is gone
+  ok   account: no device row is left
+
+226 passed, 0 failed
