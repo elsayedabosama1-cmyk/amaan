@@ -151,6 +151,37 @@ class AmaanApi(private val store: Store) {
         }
     }
 
+    /**
+     * A device's profile picture. Passing the hash the phone already has lets the relay answer 304
+     * instead of sending the same bytes again, so a refresh costs nothing when nothing changed.
+     * A 2xx with no bytes means the relay has no picture for that device yet.
+     */
+    fun avatarBytes(deviceId: String, knownHash: String? = null): Photo {
+        if (store.baseUrl.isBlank() || deviceId.isBlank()) return Photo(null, 0)
+        var path = "/v1/avatar?device=" + java.net.URLEncoder.encode(deviceId, "UTF-8")
+        if (!knownHash.isNullOrBlank()) path += "&hash=" + java.net.URLEncoder.encode(knownHash, "UTF-8")
+        val request = signedRequest("GET", path, null)
+        return client.newCall(request).execute().use { r ->
+            Photo(if (r.isSuccessful) r.body?.bytes() else null, r.code)
+        }
+    }
+
+    /**
+     * Sends a picture. A blank target means the parent's own; a child's id means that child's,
+     * which only a parent in the same household may set. The relay checks that, not the app.
+     */
+    fun putAvatar(bytes: ByteArray, target: String? = null): Res {
+        if (store.baseUrl.isBlank()) return Res(0, null, "مفيش رابط خادم محفوظ")
+        val request = signedRequest("PUT", "/v1/avatar", bytes, "image/jpeg")
+        val withTarget = request.newBuilder()
+            .apply { if (!target.isNullOrBlank()) header("x-amaan-target", target) }
+            .build()
+        return client.newCall(withTarget).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            Res(r.code, runCatching { JSONObject(text) }.getOrNull(), text)
+        }
+    }
+
     /** /health is the one route without a signature. The relay has no /v1/health. */
     fun health(): Res {
         val base = store.baseUrl
