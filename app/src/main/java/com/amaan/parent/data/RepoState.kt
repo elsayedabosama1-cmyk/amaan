@@ -29,6 +29,11 @@ data class RepoState(
     val selectedChildId: String? = null,
     /** The protection state of every child, as the relay last reported it. Empty until it arrives. */
     val protection: Protection = Protection.EMPTY,
+    /** The apps the selected child reported, and when it last reported them. */
+    val apps: List<AppEntry> = emptyList(),
+    val appsAt: Long = 0L,
+    /** Block and unblock commands for the selected child, newest first. */
+    val blockCommands: List<BlockCommand> = emptyList(),
     val storage: RepoLogic.Storage? = null,
     val location: GeoPoint? = null,
     val locationAt: Long = 0L,
