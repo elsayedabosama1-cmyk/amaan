@@ -31,7 +31,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,8 +84,16 @@ fun HomeScreen(
     onOpenLog: () -> Unit,
     onRefresh: () -> Unit,
     onOpenPhoto: (String?) -> Unit,
-    onAddChild: () -> Unit
+    onAddChild: () -> Unit,
+    onAvatarPicked: (ByteArray, String?) -> Unit
 ) {
+    // Which device the next picked picture belongs to: null is the parent's own account, a child id
+    // is that child's card. The picker itself needs no permission on the gallery.
+    var avatarTarget by remember { mutableStateOf<String?>(null) }
+    val pickAvatar = rememberAvatarPicker { bytes ->
+        onAvatarPicked(bytes, avatarTarget)
+        avatarTarget = null
+    }
     val kids = remember(state.children, state.events, state.deviceId) {
         ChildViews.all(state.children, state.events, state.deviceId)
     }
@@ -106,8 +117,13 @@ fun HomeScreen(
         AmaanHeader(
             alertCount = alerts.size,
             deviceName = state.deviceName,
+            avatarPath = state.avatars[state.deviceId],
             onOpenAlerts = onOpenLog,
-            onRefresh = onRefresh
+            onRefresh = onRefresh,
+            onPickAvatar = {
+                avatarTarget = null
+                pickAvatar()
+            }
         )
         HouseholdBanner(
             state = state,
@@ -115,10 +131,15 @@ fun HomeScreen(
         )
         ChildrenSection(
             kids = kids,
+            avatars = state.avatars,
             selectedId = state.selectedChildId,
             onSelect = onSelectChild,
             onOpen = onOpenChild,
-            onAddChild = onAddChild
+            onAddChild = onAddChild,
+            onPickAvatar = { id ->
+                avatarTarget = id
+                pickAvatar()
+            }
         )
         AlertsSection(
             alerts = alerts,
@@ -135,8 +156,10 @@ fun HomeScreen(
 private fun AmaanHeader(
     alertCount: Int,
     deviceName: String,
+    avatarPath: String?,
     onOpenAlerts: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onPickAvatar: () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -204,18 +227,13 @@ private fun AmaanHeader(
                     .clickable { onRefresh() },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFDCE9F6)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        initials(deviceName),
-                        color = DesignColors.Navy,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
+                Box(modifier = Modifier.clickable { onPickAvatar() }) {
+                    AvatarImage(
+                        path = avatarPath,
+                        initials = initials(deviceName),
+                        size = 38.dp,
+                        background = Color(0xFFDCE9F6),
+                        textColor = DesignColors.Navy
                     )
                 }
                 Icon(
@@ -321,10 +339,12 @@ private fun HouseholdBanner(state: RepoState, childCount: Int) {
 @Composable
 private fun ChildrenSection(
     kids: List<ChildView>,
+    avatars: Map<String, String>,
     selectedId: String?,
     onSelect: (String) -> Unit,
     onOpen: (String) -> Unit,
-    onAddChild: () -> Unit
+    onAddChild: () -> Unit,
+    onPickAvatar: (String) -> Unit
 ) {
     SectionTitle(text = "أبناؤنا", icon = Icons.Filled.Person)
     if (kids.isEmpty()) {
@@ -343,9 +363,11 @@ private fun ChildrenSection(
         kids.forEach { child ->
             ChildCard(
                 child = child,
+                avatarPath = avatars[child.id],
                 selected = child.id == selectedId,
                 onSelect = { onSelect(child.id) },
-                onOpen = { onOpen(child.id) }
+                onOpen = { onOpen(child.id) },
+                onPickAvatar = { onPickAvatar(child.id) }
             )
         }
         AddChildButton(onAddChild)
@@ -379,9 +401,11 @@ fun AddChildButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
 @Composable
 private fun ChildCard(
     child: ChildView,
+    avatarPath: String?,
     selected: Boolean,
     onSelect: () -> Unit,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onPickAvatar: () -> Unit
 ) {
     Surface(
         modifier = Modifier
@@ -397,19 +421,15 @@ private fun ChildCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // Initials only: the design's child photo is not something we can invent.
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFDCE9F6)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        initials(child.name),
-                        color = DesignColors.Navy,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp
+                // The child's own picture when one is set, and the initials when it is not:
+                // nothing here is invented, and tapping the circle sets or replaces it.
+                Box(modifier = Modifier.clickable { onPickAvatar() }) {
+                    AvatarImage(
+                        path = avatarPath,
+                        initials = initials(child.name),
+                        size = 52.dp,
+                        background = Color(0xFFDCE9F6),
+                        textColor = DesignColors.Navy
                     )
                 }
                 Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
