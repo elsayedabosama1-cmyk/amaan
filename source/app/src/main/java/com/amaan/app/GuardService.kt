@@ -21,6 +21,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -42,6 +43,12 @@ class GuardService : LifecycleService() {
 
     /** How many things need the camera right now; the foreground type follows this number. */
     private val cameraUsers = AtomicInteger(0)
+
+    /**
+     * The one owner of the camera. It serialises a capture and a stream, and it is the only place
+     * that says what the camera is doing right now (the settings screen reads [CameraState]).
+     */
+    private val camera = CameraOwner(CameraToolsBinding()).also { CameraState.install(it) }
 
     private fun granted(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
@@ -221,6 +228,7 @@ class GuardService : LifecycleService() {
         scope.launch {
             while (Streamer.isRunning) delay(1_000)
             releaseCamera()
+            camera.endStream()
         }
     }
 
@@ -313,11 +321,15 @@ class GuardService : LifecycleService() {
             is Command.Stream -> {
                 if (!command.on) {
                     Streamer.stop()
+                    camera.endStream()
                     TransportHolder.current.sendAlert("stream", "البث اتوقف.")
                 } else if (!settings.streamAllowed) {
                     TransportHolder.current.sendAlert("stream_blocked", "البث مقفول من إعدادات الفون — مردش.")
                     throw IgnoredCommand("بث الكاميرا مقفول من إعدادات الفون")
+                } else if (!camera.beginStream(front = true)) {
+                    throw IgnoredCommand(camera.lastError)
                 } else if (!Streamer.start(this, this, front = true)) {
+                    camera.endStream()
                     throw IgnoredCommand("بث الكاميرا شغال دلوقتي — استنى يخلص أو وقّفه")
                 } else {
                     holdCameraForStream()
@@ -340,8 +352,19 @@ class GuardService : LifecycleService() {
                     }
                     throw IgnoredCommand("طلبات الصور مقفولة من إعدادات الفون")
                 }
+                if (!camera.beginCapture(command.front)) {
+                    runCatching { TransportHolder.current.sendAlert("photo_blocked", camera.lastError) }
+                    throw IgnoredCommand(camera.lastError)
+                }
                 alert("📸 بيتم التقاط صورة دلوقتي لأن والدك طلبها")
-                val file = withCameraType { CameraTools.capture(this, this, command.front) }
+                var captured: File? = null
+                val file = try {
+                    withCameraType { CameraTools.capture(this, this, command.front) }
+                        .also { captured = it }
+                } finally {
+                    // The slot is freed even when the capture throws; the reason comes from CameraTools.
+                    camera.endCapture(captured?.absolutePath)
+                }
                 if (file != null) {
                     val kind = if (command.front) "front" else "back"
                     val delivered = TransportHolder.current.sendPhoto(file, kind)
