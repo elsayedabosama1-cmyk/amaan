@@ -26,6 +26,7 @@ object NoopTransport : RemoteTransport {
     override suspend fun sendLocation(location: Location) = Unit
     override suspend fun sendAlert(kind: String, message: String) = Unit
     override suspend fun sendPhoto(file: File, kind: String) = false
+    override suspend fun sendApps(apps: List<Pair<String, String>>) = Unit
 }
 
 /** Single injection point, so no class reaches for a global transport of its own. */
