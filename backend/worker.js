@@ -885,8 +885,10 @@ async function storageStats(env, device) {
 async function householdInfo(env, device) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
   if (!device.household_id) return json({ household_id: null }, 200);
+  // Revoked children are not part of the household any more: listing them here made the parent
+  // app show a device it can no longer command.
   const kids = await env.DB.prepare(
-    "SELECT id, name FROM devices WHERE household_id = ? AND role = 'child'",
+    "SELECT id, name FROM devices WHERE household_id = ? AND role = 'child' AND revoked_at IS NULL",
   ).bind(device.household_id).all();
   return json({ household_id: device.household_id, children: kids.results || [] }, 200);
 }
