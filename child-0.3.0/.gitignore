@@ -1,0 +1,21 @@
+# Build output
+.gradle/
+build/
+app/build/
+local.properties
+
+# Signing material - must never enter the tree
+*.jks
+*.keystore
+keystore.properties
+*.p12
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+
+# Secrets that must never be committed
+*.env
+.env.*
+secrets.properties
