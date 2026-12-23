@@ -19,8 +19,12 @@ enum class BlockState(val raw: String) {
     FAILED("failed"),
     UNKNOWN("unknown");
 
-    /** True while the block is supposed to be in force on the phone. */
-    val blocking: Boolean get() = this == PENDING || this == RECEIVED || this == ACTIVE
+    /**
+     * True only once the phone has the command. A queued (`pending`) command is not a block: the
+     * phone may be off, offline, or have refused it, so showing "blocked" for it would tell the
+     * parent something that has not happened. `received` means it arrived, `active` means it is on.
+     */
+    val blocking: Boolean get() = this == RECEIVED || this == ACTIVE
 
     companion object {
         fun of(raw: String?): BlockState =
