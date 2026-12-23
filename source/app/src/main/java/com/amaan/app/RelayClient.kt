@@ -36,11 +36,7 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         if (settings.relayUrl.isBlank()) return false
         if (settings.deviceId.isBlank()) settings.deviceId = UUID.randomUUID().toString()
 
-        val body = JSONObject()
-            .put("role", "child")
-            .put("name", settings.childName)
-            .put("pubkey", DeviceKey.publicJwk(ctx))
-            .toString()
+        val body = registerBody("child", settings.childName, DeviceKey.publicJwk(ctx)).toString()
         val response = execute("POST", "/v1/register", body.toRequestBody(json))
         val ok = response != null && (response.code == 201 || response.code == 409)
         if (ok) settings.registered = true
@@ -207,6 +203,18 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
 
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    companion object {
+        /**
+         * The exact body POST /v1/register sends. `pubkey` is a JSON object (the JWK itself), not
+         * the JWK's text: the relay reads x and y off the object, and a string is answered with
+         * bad_pubkey. Split out so a unit test can hold the shape without an Android keystore.
+         */
+        fun registerBody(role: String, name: String, pubkeyJwk: String): JSONObject = JSONObject()
+            .put("role", role)
+            .put("name", name)
+            .put("pubkey", JSONObject(pubkeyJwk))
+    }
 
     private fun errorMessage(text: String, code: Int): String {
         val error = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
