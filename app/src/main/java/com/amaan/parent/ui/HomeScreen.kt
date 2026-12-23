@@ -706,8 +706,15 @@ fun ChildrenTab(
     state: RepoState,
     onSelectChild: (String) -> Unit,
     onOpenChild: (String) -> Unit,
-    onAddChild: () -> Unit
+    onAddChild: () -> Unit,
+    onAvatarPicked: (ByteArray, String?) -> Unit
 ) {
+    // The same picture rules as the home screen: the target is the child whose card was tapped.
+    var avatarTarget by remember { mutableStateOf<String?>(null) }
+    val pickAvatar = rememberAvatarPicker { bytes ->
+        onAvatarPicked(bytes, avatarTarget)
+        avatarTarget = null
+    }
     val kids = remember(state.children, state.events, state.deviceId) {
         ChildViews.all(state.children, state.events, state.deviceId)
     }
@@ -733,9 +740,14 @@ fun ChildrenTab(
                 kids.forEach { child ->
                     ChildCard(
                         child = child,
+                        avatarPath = state.avatars[child.id],
                         selected = child.id == state.selectedChildId,
                         onSelect = { onSelectChild(child.id) },
-                        onOpen = { onOpenChild(child.id) }
+                        onOpen = { onOpenChild(child.id) },
+                        onPickAvatar = {
+                            avatarTarget = child.id
+                            pickAvatar()
+                        }
                     )
                 }
                 AddChildButton(onAddChild)
