@@ -1302,6 +1302,62 @@ function jpegBytes(n, seed = 1) {
   check("account: no device row is left", one("SELECT COUNT(*) AS n FROM devices WHERE household_id = ?", hhId) === 0, "device row left");
 }
 
+// ------------------------------------------------------- 29. protection status
+// The parent must be able to tell "the phone is offline for a while" from "the protection is gone",
+// and must never be told the child deleted the app. Each state is produced here from a real silence
+// of the right length, and a transition is recorded once, not on every poll.
+{
+  const hh = await household();
+  const HOUR = 60 * 60 * 1000;
+  async function childWith(name, silentForMs) {
+    const kid = await device();
+    await call(kid, "POST", "/v1/register", { role: "child", name, pubkey: kid.pubkey });
+    const code = (await call(hh.parent, "POST", "/v1/pair/code", {})).body.code;
+    await call(kid, "POST", "/v1/pair/claim", { code });
+    await call(kid, "POST", "/v1/event", {
+      type: "status", battery: 50, locked: false, ts: Date.now() - silentForMs,
+    });
+    return kid;
+  }
+  const live = await childWith("طفل متصل", 0);
+  const away = await childWith("طفل بعيد ساعتين", 2 * HOUR);
+  const gone = await childWith("طفل ساكت يوم", 26 * HOUR);
+
+  let r = await call(hh.parent, "GET", "/v1/protection");
+  const byId = Object.fromEntries((r.body.children || []).map((c) => [c.device_id, c]));
+  check("protection: the route answers the parent", r.status === 200 && !!r.body.now, `${r.status}`);
+  check("protection: a child heard just now is protected", byId[live.id]?.state === "protected", JSON.stringify(byId[live.id]));
+  check("protection: two hours of silence is paused, not stopped", byId[away.id]?.state === "paused", JSON.stringify(byId[away.id]));
+  check("protection: a day of silence is stopped", byId[gone.id]?.state === "stopped", JSON.stringify(byId[gone.id]));
+  check("protection: the reason is reported with the state", byId[away.id]?.reason === "silent" && byId[gone.id]?.reason === "long_silence", `${byId[away.id]?.reason}/${byId[gone.id]?.reason}`);
+
+  const countRows = (id) => (db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(id) || {}).n || 0;
+  const firstCount = countRows(away.id);
+  await call(hh.parent, "GET", "/v1/protection");
+  await call(hh.parent, "GET", "/v1/protection");
+  check("protection: polling again does not record the same transition twice", countRows(away.id) === firstCount, `${firstCount} -> ${countRows(away.id)}`);
+
+  // Recovery: the child comes back, and the parent sees the change in the other direction too.
+  await call(gone, "POST", "/v1/event", { type: "status", battery: 70, locked: true, ts: Date.now() });
+  r = await call(hh.parent, "GET", "/v1/protection");
+  const recovered = (r.body.children || []).find((c) => c.device_id === gone.id);
+  check("protection: a returning device goes back to protected", recovered?.state === "protected", JSON.stringify(recovered));
+  const lastAlert = (r.body.alerts || []).find((a) => a.device_id === gone.id);
+  check("protection: the return is recorded as a transition from stopped", lastAlert?.state === "protected" && lastAlert?.from === "stopped", JSON.stringify(lastAlert));
+
+  // Last known location travels with the state, so the parent can see where the child was.
+  await call(away, "POST", "/v1/event", { type: "location", lat: 30.05, lon: 31.24, accuracy: 9, ts: Date.now() - 2 * HOUR });
+  r = await call(hh.parent, "GET", "/v1/protection");
+  const awayNow = (r.body.children || []).find((c) => c.device_id === away.id);
+  check("protection: the last known location is included", awayNow?.last_location?.lat === 30.05 && awayNow?.last_location?.lon === 31.24, JSON.stringify(awayNow?.last_location));
+
+  r = await call(live, "GET", "/v1/protection");
+  check("protection: a child cannot read the protection route", r.status === 403 && r.body.error === "parent_only", `${r.status} ${JSON.stringify(r.body)}`);
+
+  const other = await household();
+  r = await call(other.parent, "GET", "/v1/protection");
+  check("protection: another household sees none of these children", (r.body.children || []).length === 0, JSON.stringify(r.body.children));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
-
