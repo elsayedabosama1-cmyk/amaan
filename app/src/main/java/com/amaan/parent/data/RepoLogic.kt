@@ -21,7 +21,12 @@ object RepoLogic {
         val battery: Int?,
         val locked: Boolean?,
         val lastSeenAt: Long?,
-        val online: Boolean?
+        val online: Boolean?,
+        /**
+         * The hash of this device's profile picture, or null when it has none. The app compares it
+         * with the picture it already cached: equal means nothing to download.
+         */
+        val avatarHash: String? = null
     )
 
     /** What `/v1/storage` says this household is using. */
@@ -73,7 +78,8 @@ object RepoLogic {
         battery = o.int("battery"),
         locked = o.bool("locked"),
         lastSeenAt = lastSeenOf(o),
-        online = o.bool("online")
+        online = o.bool("online"),
+        avatarHash = o.optString("avatar_hash").takeIf { it.isNotBlank() && it != "null" }
     )
 
     /**
