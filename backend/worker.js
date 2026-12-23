@@ -1068,6 +1068,17 @@ async function storePhoto(env, device, bodyBytes, request) {
     }, 413);
   }
 
+  // The parent learns about a photo from an EVENT, not from the photos table: it reads /v1/events
+  // and then pulls /v1/photo?id=<event id>. Without this row the bytes sat in D1 and nobody ever
+  // asked for them, which is exactly what happened on staging. The event id is the photo id, so the
+  // pull the parent already does finds the bytes with no extra mapping.
+  await env.DB.prepare(
+    "INSERT INTO events (id, household_id, device_id, type, kind, message, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).bind(
+    id, device.household_id, device.id, "photo", kind, null,
+    JSON.stringify({ id, kind, bytes: bodyBytes.length }), now,
+  ).run();
+
   // The bytes stay here until the parent fetches them: a photo must not be lost because the parent
   // phone happened to be asleep at the moment it was taken.
   const used = await env.DB.prepare(
