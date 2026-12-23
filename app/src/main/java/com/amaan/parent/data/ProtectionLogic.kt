@@ -141,6 +141,24 @@ object ProtectionLogic {
         return Protection(now, children, alerts.sortedByDescending { it.ts })
     }
 
+    /**
+     * How old a state may be before it stops being "now". The app polls every few seconds while it
+     * is open, so five minutes of no fresh answer means the network is gone, and the screen must say
+     * that instead of showing the last answer as if it were live.
+     */
+    const val FRESH_WINDOW_MS = 5 * 60 * 1000L
+
+    /** True when the state on screen was read too long ago to be presented as the current one. */
+    fun stale(protectionNowMs: Long, nowMs: Long): Boolean =
+        protectionNowMs <= 0L || nowMs - protectionNowMs > FRESH_WINDOW_MS
+
+    /** The headline when the answer itself is old: what is known, and that it is old. */
+    fun staleTitle(state: ProtectionState): String = "آخر حالة معروفة: ${title(state)}"
+
+    fun staleDetail(protectionNowMs: Long, nowMs: Long): String =
+        if (protectionNowMs <= 0L) "لسه ما وصلتش حالة من الخادم. اسحب لتحديث."
+        else "مفيش تحديث من الخادم ${ago(protectionNowMs, nowMs)} — الحالة اللي فوق مش لحظية."
+
     /** The headline. Short, and never a claim the relay did not make. */
     fun title(state: ProtectionState): String = when (state) {
         ProtectionState.PROTECTED -> "محمي"
