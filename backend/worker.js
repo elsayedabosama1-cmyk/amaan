@@ -20,6 +20,41 @@ const PHOTO_TTL_DAYS = 7;
 // D1 holds the photo bytes, so a household cannot be allowed to fill the database. These two numbers
 // are the whole safety margin; raise them only after checking the free-plan storage (500 MB).
 const MAX_PHOTOS_PER_HOUSEHOLD = 60;
+// An avatar is downscaled to 512x512 JPEG on the phone before it is sent; this is the hard ceiling
+// the relay enforces regardless of what the phone claims to have done.
+const MAX_AVATAR_BYTES = 150 * 1024;
+
+/* ---------------------------------------------------------------- protection state */
+/**
+ * How long a child may stay silent before the parent stops being told the device is protected.
+ *
+ * The child sends a status/location event every 30 minutes by default (15, 30 or 60 are the options
+ * its settings offer, and the whole thing can be switched off on the child side). 90 minutes is
+ * therefore one missed beat at the slowest setting plus a margin: silence inside that window is a
+ * normal gap, not a problem. Past it the device is not reaching the relay, and past a day of silence
+ * the protection component itself is gone or permanently off.
+ *
+ * These two numbers are the only place the thresholds live. The parent app never computes the state
+ * itself: it draws what the relay reports, so the screen cannot disagree with the server.
+ */
+const PROTECTED_WINDOW_MS = 90 * 60 * 1000;
+const STOPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The state of one device, from the last moment it was heard and the current time.
+ *
+ * "paused" is deliberately not called "deleted": a phone with no internet, a child who switched the
+ * device off, and a removed app all look the same from here, and claiming the worst one would be a
+ * lie the parent might act on.
+ */
+function protectionOf(lastSeenMs, nowMs) {
+  const seen = Number(lastSeenMs || 0);
+  if (!seen) return { state: "stopped", reason: "never_seen" };
+  const age = Math.max(0, nowMs - seen);
+  if (age <= PROTECTED_WINDOW_MS) return { state: "protected", reason: "recent" };
+  if (age <= STOPPED_WINDOW_MS) return { state: "paused", reason: "silent" };
+  return { state: "stopped", reason: "long_silence" };
+}
 const MAX_PHOTO_BYTES_PER_HOUSEHOLD = 16 * 1024 * 1024;
 const RATE_LIMIT_PER_MINUTE = 120;
 
@@ -318,9 +353,12 @@ async function handleRequest(request, env, ctx) {
     // A photo is the only route allowed a large body; everything else is a small JSON document and
     // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
     // limit and turn a client mistake into a 500.
-    const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : MAX_JSON_BYTES;
+    // The avatar route carries an image, not JSON, so it gets the avatar ceiling instead of the
+    // small JSON one; anything above it is refused before the handler ever runs.
+    const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : path === "/v1/avatar" ? MAX_AVATAR_BYTES : MAX_JSON_BYTES;
     if (bodyBytes.length > bodyLimit) {
-      return json({ error: path === "/v1/photo" ? "photo_too_large" : "payload_too_large", max: bodyLimit }, 413);
+      const tooLarge = path === "/v1/photo" ? "photo_too_large" : path === "/v1/avatar" ? "avatar_too_large" : "payload_too_large";
+      return json({ error: tooLarge, max: bodyLimit }, 413);
     }
 
     if (path === "/v1/register") return await register(request, env, bodyBytes);
@@ -342,6 +380,12 @@ async function handleRequest(request, env, ctx) {
         return await ackCommand(env, device, bodyBytes);
       case "/v1/event":
         return await recordEvent(env, device, bodyBytes);
+      case "/v1/protection":
+        return await protectionStatus(env, device, url);
+      case "/v1/avatar":
+        return request.method === "PUT"
+          ? await storeAvatar(env, device, bodyBytes, request)
+          : await sendAvatar(env, device, url);
       case "/v1/photo":
         return request.method === "PUT"
           ? await storePhoto(env, device, bodyBytes, request)
@@ -615,6 +659,7 @@ async function deleteDevice(request, env, device, bodyBytes) {
     env.DB.prepare("DELETE FROM safe_zones WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
@@ -767,6 +812,138 @@ async function sendPhoto(env, device, url) {
   });
 }
 
+
+/* -------------------------------------------------------------- protection status */
+
+/**
+ * The protection state of every child in the household, plus the transitions that actually happened.
+ *
+ * Transitions are written here, lazily, because the free plan has no cron: each time a parent asks,
+ * the state is recomputed and a row is added only when it differs from the last one recorded. That
+ * one rule is what makes an alert fire once per real change instead of on every poll.
+ */
+async function protectionStatus(env, device, url) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ now: nowMs(), children: [], alerts: [] }, 200);
+  const now = nowMs();
+  const rows = await env.DB.prepare(
+    "SELECT d.id, d.name, s.ts AS status_ts, " +
+      "(SELECT MAX(ts) FROM events e WHERE e.device_id = d.id) AS last_event_ts, " +
+      "(SELECT ts FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS loc_ts, " +
+      "(SELECT lat FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS lat, " +
+      "(SELECT lon FROM locations l WHERE l.device_id = d.id ORDER BY l.ts DESC LIMIT 1) AS lon " +
+      "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id " +
+      "WHERE d.household_id = ? AND d.role = 'child' AND d.revoked_at IS NULL",
+  ).bind(device.household_id).all();
+
+  const children = [];
+  for (const r of rows.results || []) {
+    const lastSeen = Number(r.status_ts || r.last_event_ts || 0) || null;
+    const info = protectionOf(lastSeen, now);
+    const last = await env.DB.prepare(
+      "SELECT state FROM protection_events WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
+    ).bind(r.id).first();
+    const prevState = last ? last.state : null;
+    if (prevState !== info.state) {
+      await env.DB.prepare(
+        "INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(newId("prot"), device.household_id, r.id, info.state, prevState, now).run();
+    }
+    children.push({
+      device_id: r.id,
+      name: r.name || "جهاز",
+      state: info.state,
+      reason: info.reason,
+      last_seen: lastSeen,
+      last_location: r.lat === null || r.lon === null ? null : { lat: r.lat, lon: r.lon, ts: Number(r.loc_ts) },
+    });
+  }
+
+  const alerts = await env.DB.prepare(
+    "SELECT id, device_id, state, prev_state, ts FROM protection_events " +
+      "WHERE household_id = ? ORDER BY ts DESC LIMIT 50",
+  ).bind(device.household_id).all();
+
+  return json({
+    now,
+    children,
+    alerts: (alerts.results || []).map((a) => ({
+      id: a.id,
+      device_id: a.device_id,
+      state: a.state,
+      from: a.prev_state || null,
+      ts: Number(a.ts),
+    })),
+  }, 200);
+}
+
+/* ------------------------------------------------------------------ avatars */
+
+/**
+ * The device an avatar request is about. A parent may change its own picture or any child's in its
+ * household; a child may change its own and nothing else. Anything else is refused before a byte is
+ * stored, so one household can never touch another's pictures.
+ */
+async function avatarTarget(env, device, wanted) {
+  const targetId = wanted || device.id;
+  const target = await deviceRow(env, targetId);
+  if (!target) return { error: "unknown_device", status: 404 };
+  if (target.id === device.id) return { target };
+  if (device.role !== "parent") return { error: "parent_only", status: 403 };
+  if (!device.household_id || target.household_id !== device.household_id) {
+    return { error: "not_your_device", status: 403 };
+  }
+  return { target };
+}
+
+async function storeAvatar(env, device, bodyBytes, request) {
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const wanted = request.headers.get("x-amaan-target") || "";
+  const found = await avatarTarget(env, device, wanted);
+  if (found.error) return json({ error: found.error }, found.status);
+  if (!bodyBytes || bodyBytes.length === 0) return json({ error: "empty_avatar" }, 400);
+  if (bodyBytes.length > MAX_AVATAR_BYTES) {
+    return json({ error: "avatar_too_large", max: MAX_AVATAR_BYTES }, 413);
+  }
+  // Only a real JPEG is accepted: a wrong file type here would show up as a broken picture later.
+  if (bodyBytes[0] !== 0xff || bodyBytes[1] !== 0xd8) return json({ error: "bad_image" }, 400);
+  const hash = (await sha256Hex(bodyBytes)).slice(0, 32);
+  const now = nowMs();
+  // One row per device: the previous picture's bytes are gone with the update, which is what keeps
+  // the free D1 quota flat no matter how often a picture is replaced.
+  await env.DB.prepare(
+    "INSERT INTO avatars (device_id, household_id, bytes_b64, size, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(device_id) DO UPDATE SET bytes_b64 = excluded.bytes_b64, size = excluded.size, " +
+      "hash = excluded.hash, updated_at = excluded.updated_at",
+  ).bind(found.target.id, device.household_id, bytesToB64(bodyBytes), bodyBytes.length, hash, now).run();
+  return json({ ok: true, device_id: found.target.id, hash, size: bodyBytes.length, updated_at: now }, 200);
+}
+
+async function sendAvatar(env, device, url) {
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const wanted = url.searchParams.get("device") || "";
+  const found = await avatarTarget(env, device, wanted);
+  if (found.error) return json({ error: found.error }, found.status);
+  const row = await env.DB.prepare("SELECT bytes_b64, hash, updated_at FROM avatars WHERE device_id = ?")
+    .bind(found.target.id)
+    .first();
+  if (!row) return json({ error: "no_avatar" }, 404);
+  // The app keeps the last picture on the phone; an unchanged hash means no bytes on the wire.
+  const etag = `"${row.hash}"`;
+  if ((url.searchParams.get("hash") || "") === row.hash) {
+    return new Response(null, { status: 304, headers: { etag, "x-amaan-hash": row.hash } });
+  }
+  return new Response(b64ToBytes(row.bytes_b64), {
+    status: 200,
+    headers: {
+      "content-type": "image/jpeg",
+      etag,
+      "x-amaan-hash": row.hash,
+      "x-amaan-updated-at": String(row.updated_at),
+    },
+  });
+}
+
 /* ------------------------------------------------------------------ parent reads */
 
 async function listChildren(env, device) {
@@ -774,7 +951,9 @@ async function listChildren(env, device) {
   if (!device.household_id) return json({ children: [] }, 200);
   const rows = await env.DB.prepare(
     "SELECT d.id, d.name, d.created_at, s.battery, s.locked, s.ts AS status_ts, " +
-      "(SELECT MAX(ts) FROM events e WHERE e.device_id = d.id) AS last_event_ts " +
+      "(SELECT MAX(ts) FROM events e WHERE e.device_id = d.id) AS last_event_ts, " +
+      "(SELECT hash FROM avatars a WHERE a.device_id = d.id) AS avatar_hash, " +
+      "(SELECT updated_at FROM avatars a WHERE a.device_id = d.id) AS avatar_updated_at " +
       "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id " +
       "WHERE d.household_id = ? AND d.role = 'child' AND d.revoked_at IS NULL",
   ).bind(device.household_id).all();
@@ -785,6 +964,8 @@ async function listChildren(env, device) {
     locked: r.locked === null ? null : !!r.locked,
     last_seen: r.status_ts || r.last_event_ts || null,
     online: false,
+    avatar_hash: r.avatar_hash || null,
+    avatar_updated_at: r.avatar_updated_at || null,
   }));
   return json({ children }, 200);
 }
@@ -925,6 +1106,9 @@ async function deleteAccount(env, device) {
   for (const id of ids) {
     for (const sql of perDevice) stmts.push(env.DB.prepare(sql).bind(id));
   }
+  // Profile pictures belong to the household, not to the device that uploaded them: a child's
+  // picture was set by the parent, so deleting devices one by one would never reach it.
+  stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
