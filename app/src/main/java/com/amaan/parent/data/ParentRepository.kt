@@ -322,29 +322,10 @@ class ParentRepository private constructor(private val app: Context) {
 
     /* ---------------------------------------------------------------- revoke */
 
-    suspend fun unpair(): Result<Unit> = withContext(Dispatchers.IO) {
-        val child = store.childDeviceId
-        if (child == null) {
-            return@withContext fail("لسه مفيش جهاز ابنة معروف. مفيش حاجة تتلغي.")
-        }
-        try {
-            val res = api.revoke(child)
-            if (!res.ok) {
-                return@withContext fail("إلغاء الربط فشل: ${res.message()}")
-            }
-            store.clearPairing()
-            // The photos of that child must not stay on this phone after the link is gone.
-            PhotoStore.clear(app)
-            _state.value = _state.value.copy(
-                childDeviceId = null,
-                pairCode = null,
-                events = emptyList(),
-                message = "تم إلغاء ربط موبايل الابنة."
-            )
-            Result.success(Unit)
-        } catch (e: Exception) {
-            fail("إلغاء الربط فشل: ${e.message}")
-        }
+    suspend fun unpair(): Result<Unit> {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+            ?: return fail("لسه مفيش جهاز ابنة معروف. مفيش حاجة تتلغي.")
+        return unpairChild(child)
     }
 
     /**
@@ -568,12 +549,21 @@ class ParentRepository private constructor(private val app: Context) {
                 if (store.childDeviceId != child.id) store.childDeviceId = child.id
                 if (child.name != null) store.childName = child.name
             }
+            // The selection follows the relay's list: the child that was selected stays selected
+            // while it is still there, and the first child is chosen only when nothing valid is.
+            val keep = _state.value.selectedChildId ?: store.childDeviceId
+            val selected = devices.firstOrNull { it.id == keep } ?: devices.firstOrNull()
+            if (selected != null) {
+                if (store.childDeviceId != selected.id) store.childDeviceId = selected.id
+                if (selected.name != null) store.childName = selected.name
+            }
             _state.value = _state.value.copy(
                 children = devices,
-                childDeviceId = store.childDeviceId,
-                childName = store.childName,
-                battery = child?.battery ?: _state.value.battery,
-                locked = child?.locked ?: _state.value.locked
+                selectedChildId = selected?.id,
+                childDeviceId = selected?.id,
+                childName = selected?.name ?: store.childName,
+                battery = selected?.battery ?: _state.value.battery,
+                locked = selected?.locked ?: _state.value.locked
             )
             Result.success(Unit)
         } catch (e: Exception) {
@@ -646,6 +636,69 @@ class ParentRepository private constructor(private val app: Context) {
         }
     }
 
+    /* ------------------------------------------------------- child selection */
+
+    /**
+     * Picks the child every card, command and photo on the screen belongs to. It is persisted, so a
+     * restart comes back to the same child instead of quietly switching to another one.
+     */
+    fun selectChild(deviceId: String) {
+        if (deviceId.isBlank()) return
+        store.childDeviceId = deviceId
+        val child = _state.value.children.firstOrNull { it.id == deviceId }
+        if (child?.name != null) store.childName = child.name
+        _state.value = _state.value.copy(
+            selectedChildId = deviceId,
+            childDeviceId = deviceId,
+            childName = child?.name ?: _state.value.childName,
+            battery = child?.battery,
+            locked = child?.locked
+        )
+    }
+
+    /**
+     * Unpairs ONE child: the relay revokes that device, and only that child's events and saved
+     * photos are removed here. The other children keep their data, and if the removed child was
+     * the selected one the screen moves to another child instead of going blank.
+     */
+    suspend fun unpairChild(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز محدد")
+        try {
+            val res = api.revoke(deviceId)
+            if (!res.ok) return@withContext fail("إلغاء ربط الجهاز فشل: ${res.message()}")
+            forgetChild(deviceId)
+            _state.value = _state.value.copy(message = "تم إلغاء ربط الجهاز.")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إلغاء ربط الجهاز فشل: ${e.message}")
+        }
+    }
+
+    /** Removes one child's events, photos and settings, and never touches the others. */
+    private fun forgetChild(deviceId: String) {
+        val gone = _state.value.events.filter { it.deviceId == deviceId }
+        gone.forEach { PhotoStore.delete(it.photoPath) }
+        val kept = _state.value.events.filterNot { it.deviceId == deviceId }
+        store.eventsCache = eventsToJson(kept)
+        store.lastEventTs = kept.maxOfOrNull { it.createdAt } ?: 0L
+        val remaining = _state.value.children.filterNot { it.id == deviceId }
+        val next = if (_state.value.selectedChildId == deviceId) remaining.firstOrNull()?.id else _state.value.selectedChildId
+        if (store.childDeviceId == deviceId) store.childDeviceId = next
+        if (next != null && next != store.childDeviceId) store.childDeviceId = next
+        _state.value = derived(
+            _state.value.copy(
+                events = kept,
+                children = remaining,
+                selectedChildId = next,
+                childDeviceId = next,
+                childName = remaining.firstOrNull { it.id == next }?.name,
+                lastPhotoPath = null,
+                pairCode = null
+            ),
+            kept
+        )
+    }
+
     /* ------------------------------------------------------------- internals */
 
     /** The last attempt to read /v1/events worked. This is what the connection dot shows. */
@@ -667,9 +720,11 @@ class ParentRepository private constructor(private val app: Context) {
         val location = events.firstOrNull { it.type == "location" }
         val status = events.firstOrNull { it.type == "status" }
         val photo = events.firstOrNull { it.type == "photo" && it.photoPath != null }
+        // Only when nothing is selected yet: a child that happens to post must never change which
+        // child the parent is looking at.
         val child = events.firstOrNull { it.deviceId.isNotBlank() && it.deviceId != store.deviceId }?.deviceId
 
-        if (child != null && store.childDeviceId != child) store.childDeviceId = child
+        if (child != null && store.childDeviceId == null) store.childDeviceId = child
 
         val lat = location?.payload.num("lat")
         val lon = location?.payload.num("lon")
