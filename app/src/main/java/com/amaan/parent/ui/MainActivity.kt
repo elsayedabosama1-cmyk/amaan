@@ -170,6 +170,13 @@ fun RootScreen(repo: ParentRepository) {
                         photoPath = path
                         route = "photo"
                     },
+                    onOpenBlock = {
+                        route = "block"
+                        scope.launch {
+                            repo.refreshApps()
+                            repo.refreshBlockCommands()
+                        }
+                    },
                     onBack = { route = "main" }
                 )
 
@@ -206,6 +213,19 @@ fun RootScreen(repo: ParentRepository) {
                         photoPath = path
                         route = "photo"
                     }
+                )
+
+                route == "block" -> BlockAppsScreen(
+                    state = state,
+                    onBack = { route = "child" },
+                    onRefresh = {
+                        scope.launch {
+                            repo.refreshApps()
+                            repo.refreshBlockCommands()
+                        }
+                    },
+                    onBlock = { pkg, minutes -> scope.launch { repo.blockApp(pkg, minutes) } },
+                    onUnblock = { pkg -> scope.launch { repo.unblockApp(pkg) } }
                 )
 
                 route == "protection" -> ProtectionScreen(
