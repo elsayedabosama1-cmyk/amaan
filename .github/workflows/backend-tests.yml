@@ -2,10 +2,9 @@ name: Amaan backend tests
 
 on:
   push:
-    branches: ["security-fixes"]
+    branches: [ "main" ]
     paths:
       - "backend/**"
-      - ".github/workflows/backend-tests.yml"
   workflow_dispatch:
 
 permissions:

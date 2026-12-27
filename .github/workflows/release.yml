@@ -1,9 +1,17 @@
 name: release
 
+# Manual only: publishing is a deliberate step, never a side effect of a push.
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      aab_path:
+        description: "مسار ملف الـAAB (المسار الافتراضي هو ناتج bundleRelease لتطبيق الطفل)"
+        required: false
+        default: "child-app/app/build/outputs/bundle/release/app-release.aab"
+      tag:
+        description: "اسم الإصدار اللي هتترفع عليه الحزمة"
+        required: false
+        default: "amaan-aab"
 
 permissions:
   contents: write
@@ -16,10 +24,15 @@ jobs:
       - name: Publish AAB release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AAB_PATH: ${{ inputs.aab_path }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -e
-          AAB=$(ls *.aab | head -1)
-          echo "asset: $AAB"
-          gh release view amaan-aab >/dev/null 2>&1 || gh release create amaan-aab --title "Amaan AAB" --notes "حزمة أندرويد للنشر (AAB) لتطبيق أمان."
-          gh release upload amaan-aab "$AAB" --clobber
-          gh release view amaan-aab --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          if [ ! -f "$AAB_PATH" ]; then
+            echo "::error::مفيش AAB على المسار $AAB_PATH. ابني الحزمة الأول (cd child-app && ./gradlew bundleRelease) أو حدّد المسار الصح."
+            exit 1
+          fi
+          echo "asset: $AAB_PATH"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Amaan AAB" --notes "حزمة أندرويد للنشر (AAB) لتطبيق أمان."
+          gh release upload "$TAG" "$AAB_PATH" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
