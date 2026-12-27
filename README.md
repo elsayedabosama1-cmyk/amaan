@@ -1,27 +1,33 @@
 # أمان — Amaan
 
-تطبيق حماية أبوي للأندرويد: بيبعت حالة الجهاز وموقعه كل مدة، وبيصوّر صورة أو بث قصير
-من الكاميرا لما الوالد يطلبها. الحماية بتشتغل كخدمة أمامية ثابتة (foreground service).
+تطبيق حماية أبوي للأندرويد: تطبيق للوالد يتابع الأجهزة، وتطبيق للطفل يبعت الحالة والموقع ويستقبل الأوامر. المستودع ده فيه البرنامج كله في مكان واحد.
 
-## الحزم
-- تطبيق الوالد: `com.amaan.parent`
-- تطبيق الطفل: `com.amaan.app`
+| المجلد | إيه اللي جواه | الحزمة | النسخة |
+|---|---|---|---|
+| `parent-app/` | تطبيق الوالد (Kotlin + Compose): الأجهزة، الصور، حالة الحماية | `com.amaan.parent` | 1.1.9 (vc 10) |
+| `child-app/` | تطبيق الطفل: الخدمة الأمامية، الموقع، الكاميرا، الاقتران | `com.amaan.app` | 0.2.10 |
+| `backend/` | الـWorker بتاع الـrelay + المخطط والترحيلات والاختبارات | — | — |
+| `docs/` | البروتوكول، السياسات، عقد حالة الحماية | — | — |
 
-## الإصدار الحالي
-0.2.6 (versionCode 9)
+`parent-app/archives/` فيها نسخ المصدر القديمة (1.1.6 و1.1.7 و1.1.8) للرجوع بس، والكود الحالي في `parent-app/app`.
 
-## الأمان والتوقيع
-الـAAB موقّع بمفتاح الإصدار:
-- Subject: `CN=Amaan Child, O=Amaan, C=EG`
-- SHA-256: `DD:71:59:74:BA:DA:05:DC:E0:9F:FF:4F:18:E9:E1:9C:CD:12:DF:9E:92:4B:D6:B7:58:5A:32:69:A7:D5:46:89`
+## البناء
 
-## سياسة الخصوصية
-https://elsayedabosama1-cmyk.github.io/policies/amaan.html
+كل تطبيق مشروع Gradle مستقل وله الـwrapper بتاعه:
 
-## الملفات
-- `amaan-child-0.2.6-9.aab` — حزمة أندرويد للنشر على Google Play.
-- `PRIVACY.md` — ملخص سياسة الخصوصية.
+    cd parent-app && ./gradlew assembleDebug     # Gradle 8.7 · AGP 8.6.1 · Kotlin 2.0.21
+    cd child-app  && ./gradlew assembleDebug     # Gradle 8.13 · AGP 8.13.2 · Kotlin 2.2.20
 
-## السورس
-سورس تطبيق الطفل كامل في مجلد `source/` (Kotlin + Jetpack Compose). تطبيق ولي الأمر
-(`com.amaan.parent`) وسورس الـrelay في حزم منفصلة.
+الـbackend على كلاودفلير، واختباراته محليًا: `cd backend && node test/run.mjs`
+
+## التوقيع
+
+المفتاح مش في المستودع ومش هيتحط فيه. البناء الموقّع بيقرأ من متغيرات بيئة أو من `keystore.properties` محلي (والاتنين في `.gitignore`): `AMAAN_KEYSTORE_PATH` و `AMAAN_STORE_PASSWORD` و `AMAAN_KEY_ALIAS` و `AMAAN_KEY_PASSWORD`. في CI المفتاح بيتفك من `AMAAN_KEYSTORE_BASE64` في أسرار المستودع.
+
+## الإصدارات
+
+الحزم (`.aab` و `.apk`) مش بتتخزن في git، بتنزل كـrelease assets بس.
+
+## الخصوصية
+
+سياسة الخصوصية في PRIVACY.md، والصفحة المنشورة: https://elsayedabosama1-cmyk.github.io/policies/amaan.html
