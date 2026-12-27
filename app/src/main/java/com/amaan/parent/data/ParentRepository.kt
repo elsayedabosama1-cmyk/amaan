@@ -307,6 +307,7 @@ class ParentRepository private constructor(private val app: Context) {
             stopSync()
             store.wipeRegistration()
             PhotoStore.clear(app)
+            AvatarStore.clear(app)
             _state.value = RepoState(
                 baseUrl = store.baseUrl,
                 deviceName = store.deviceName,
@@ -338,6 +339,7 @@ class ParentRepository private constructor(private val app: Context) {
             stopSync()
             store.wipeRegistration()
             PhotoStore.clear(app)
+            AvatarStore.clear(app)
             _state.value = RepoState(
                 baseUrl = store.baseUrl,
                 deviceName = store.deviceName,
@@ -571,6 +573,74 @@ class ParentRepository private constructor(private val app: Context) {
         }
     }
 
+    /**
+     * Brings the profile pictures up to date. Each device's picture is downloaded only when its
+     * hash differs from what is already on the phone, so a refresh with nothing changed costs
+     * nothing. The screens draw whatever ends up in [RepoState.avatars].
+     */
+    suspend fun refreshAvatars(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (store.baseUrl.isBlank()) return@withContext Result.success(Unit)
+        try {
+            val devices = _state.value.children
+            val keep = LinkedHashSet<String>()
+            val paths = LinkedHashMap<String, String>(_state.value.avatars)
+            for (device in devices) {
+                val hash = device.avatarHash ?: continue
+                keep.add(hash)
+                val cached = AvatarStore.saved(app, hash)
+                if (cached != null) {
+                    paths[device.id] = cached.absolutePath
+                    continue
+                }
+                val got = api.avatarBytes(device.id)
+                val bytes = got.bytes ?: continue
+                val saved = AvatarStore.save(app, hash, bytes) ?: continue
+                paths[device.id] = saved.absolutePath
+            }
+            // A picture nobody shows any more is deleted: a child who changes their face ten times
+            // must not leave ten copies on the phone.
+            for ((id, path) in paths.toList()) {
+                val hash = java.io.File(path).name.removeSuffix(".jpg")
+                if (hash !in keep) paths.remove(id)
+            }
+            AvatarStore.prune(app, keep)
+            _state.value = _state.value.copy(avatars = paths)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة الصور فشلت: ${e.message}")
+        }
+    }
+
+    /**
+     * Sets a profile picture. A blank target is the parent's own; a child's id is that child's.
+     * The bytes are already downscaled to 512 and under 150 KB by the caller; the relay checks the
+     * size and the JPEG header again, and a refusal is reported, never swallowed.
+     */
+    suspend fun setAvatar(jpeg: ByteArray, target: String? = null): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+            if (jpeg.isEmpty()) return@withContext fail("الصورة فاضية")
+            if (AvatarLogic.tooLarge(jpeg.size)) return@withContext fail("الصورة كبيرة — الحد ١٥٠ ك.ب")
+            try {
+                val res = api.putAvatar(jpeg, target)
+                if (!res.ok) return@withContext fail("رفع الصورة فشل: ${res.message()}")
+                val id = target?.takeIf { it.isNotBlank() } ?: store.deviceId
+                val hash = res.json?.optString("hash").orEmpty().ifBlank { null }
+                val saved = AvatarStore.save(app, hash, jpeg)
+                if (saved != null) {
+                    _state.value = _state.value.copy(
+                        avatars = _state.value.avatars + (id to saved.absolutePath)
+                    )
+                }
+                // The list now carries the new hash, so the next refresh knows there is nothing
+                // to download for this device.
+                refreshChildren()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                fail("رفع الصورة فشل: ${e.message}")
+            }
+        }
+
     /** GET /v1/storage: how much this household is using on the relay. */
     suspend fun refreshStorage(): Result<Unit> = withContext(Dispatchers.IO) {
         if (!store.registered || store.baseUrl.isBlank()) {
@@ -605,6 +675,7 @@ class ParentRepository private constructor(private val app: Context) {
                     stopSync()
                     store.wipeRegistration()
                     PhotoStore.clear(app)
+                    AvatarStore.clear(app)
                     _state.value = RepoState(
                         baseUrl = store.baseUrl,
                         deviceName = store.deviceName,
@@ -616,6 +687,7 @@ class ParentRepository private constructor(private val app: Context) {
                 store.childDeviceId -> {
                     store.clearPairing()
                     PhotoStore.clear(app)
+                    AvatarStore.clear(app)
                     _state.value = _state.value.copy(
                         children = remaining,
                         childDeviceId = null,
@@ -752,6 +824,7 @@ class ParentRepository private constructor(private val app: Context) {
             store.wipeRegistration()
             stopSync()
             PhotoStore.clear(app)
+            AvatarStore.clear(app)
             _state.value = _state.value.copy(
                 registered = false,
                 childDeviceId = null,

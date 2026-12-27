@@ -20,6 +20,11 @@ data class RepoState(
     val socketConnected: Boolean = false,
     val sync: SyncHealth = SyncHealth(),
     val children: List<RepoLogic.Child> = emptyList(),
+    /**
+     * Cached profile picture per device id, as a local file path. Filled by the repository from the
+     * avatar cache, never fetched by the screens themselves.
+     */
+    val avatars: Map<String, String> = emptyMap(),
     /** Which child every card, command and photo on the screen belongs to. */
     val selectedChildId: String? = null,
     val storage: RepoLogic.Storage? = null,
