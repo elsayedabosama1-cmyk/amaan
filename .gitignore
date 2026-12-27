@@ -8,3 +8,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Build output and signing material never go into git
+*.aab
+*.apk
+*.jks
+*.keystore
+*.p12
+keystore.properties
