@@ -1,0 +1,125 @@
+name: consolidate-app
+
+# Runs once, by hand. Merges the parent 1.1.9 line with the protection line,
+# restructures the repository into one project, and pushes the result to main.
+# It never builds an app and never publishes a release.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  consolidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge the two parent lines
+        run: |
+          set -euo pipefail
+          git config user.name "amaan-consolidate"
+          git config user.email "consolidate@local"
+          git checkout -B consolidate origin/protection-status
+          if ! git merge --no-ff -m "merge: parent 1.1.9 line into the protection line" origin/home-redesign; then
+            echo "conflict in the backend: keeping the protection side"
+            git checkout --ours backend/schema.sql backend/worker.js || true
+            git add backend/schema.sql backend/worker.js
+            git commit -m "merge: parent 1.1.9 line (backend keeps the protection routes)"
+          fi
+          echo "merged: $(git log --oneline -1)"
+
+      - name: Rebuild the tree as one project
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/out /tmp/pz
+          python3 - <<'PY'
+          import zipfile, shutil, os, pathlib
+
+          root = pathlib.Path(os.getcwd())
+          out = pathlib.Path('/tmp/out')
+          out.mkdir()
+
+          with zipfile.ZipFile(root / 'parent' / 'amaan-parent-1.1.9-src.zip') as z:
+              z.extractall('/tmp/pz')
+          shutil.copytree('/tmp/pz', out / 'parent-app')
+          shutil.rmtree(out / 'parent-app' / 'app')
+          shutil.copytree(root / 'app', out / 'parent-app' / 'app')
+          (out / 'parent-app' / 'archives').mkdir()
+          for z in sorted((root / 'parent').glob('*.zip')):
+              shutil.copy2(z, out / 'parent-app' / 'archives' / z.name)
+
+          shutil.copytree(root / 'source', out / 'child-app')
+          shutil.rmtree(out / 'child-app' / '.github', ignore_errors=True)
+          shutil.copytree(out / 'parent-app' / 'gradle' / 'wrapper', out / 'child-app' / 'gradle' / 'wrapper', dirs_exist_ok=True)
+          props = out / 'child-app' / 'gradle' / 'wrapper' / 'gradle-wrapper.properties'
+          props.write_text(props.read_text().replace('gradle-8.7-bin.zip', 'gradle-8.13-bin.zip'))
+          for f in ('gradlew', 'gradlew.bat'):
+              shutil.copy2(out / 'parent-app' / f, out / 'child-app' / f)
+          os.chmod(out / 'child-app' / 'gradlew', 0o755)
+
+          shutil.copytree(root / 'backend', out / 'backend')
+          shutil.copytree(root / 'docs', out / 'docs')
+
+          for p in ('app', 'source', 'backend', 'docs', 'parent', 'signing',
+                    'amaan-child-0.2.6-9.aab', 'README.md'):
+              if (root / p).exists():
+                  os.system('git rm -r -q --ignore-unmatch ' + p)
+          shutil.copytree(out, root, dirs_exist_ok=True)
+          print('tree rebuilt')
+          PY
+          ls -a
+
+      - name: Write the README and the workflows
+        run: |
+          set -euo pipefail
+          cat > README.md <<'RDME'
+          # أمان — Amaan
+
+          تطبيق حماية أبوي للأندرويد: تطبيق للوالد يتابع الأجهزة، وتطبيق للطفل يبعت الحالة والموقع ويستقبل الأوامر. المستودع ده فيه البرنامج كله في مكان واحد.
+
+          | المجلد | إيه اللي جواه | الحزمة | النسخة |
+          |---|---|---|---|
+          | `parent-app/` | تطبيق الوالد (Kotlin + Compose): الأجهزة، الصور، حالة الحماية | `com.amaan.parent` | 1.1.9 (vc 10) |
+          | `child-app/` | تطبيق الطفل: الخدمة الأمامية، الموقع، الكاميرا، الاقتران | `com.amaan.app` | 0.2.10 |
+          | `backend/` | الـWorker بتاع الـrelay + المخطط والترحيلات والاختبارات | — | — |
+          | `docs/` | البروتوكول، السياسات، عقد حالة الحماية | — | — |
+
+          `parent-app/archives/` فيها نسخ المصدر القديمة (1.1.6 و1.1.7 و1.1.8) للرجوع بس، والكود الحالي في `parent-app/app`.
+
+          ## البناء
+
+          كل تطبيق مشروع Gradle مستقل وله الـwrapper بتاعه:
+
+              cd parent-app && ./gradlew assembleDebug     # Gradle 8.7 · AGP 8.6.1 · Kotlin 2.0.21
+              cd child-app  && ./gradlew assembleDebug     # Gradle 8.13 · AGP 8.13.2 · Kotlin 2.2.20
+
+          الـbackend على كلاودفلير، واختباراته محليًا: `cd backend && node test/run.mjs`
+
+          ## التوقيع
+
+          المفتاح مش في المستودع ومش هيتحط فيه. البناء الموقّع بيقرأ من متغيرات بيئة أو من `keystore.properties` محلي (والاتنين في `.gitignore`): `AMAAN_KEYSTORE_PATH` و `AMAAN_STORE_PASSWORD` و `AMAAN_KEY_ALIAS` و `AMAAN_KEY_PASSWORD`. في CI المفتاح بيتفك من `AMAAN_KEYSTORE_BASE64` في أسرار المستودع.
+
+          ## الإصدارات
+
+          الحزم (`.aab` و `.apk`) مش بتتخزن في git، بتنزل كـrelease assets بس.
+
+          ## الخصوصية
+
+          سياسة الخصوصية في PRIVACY.md، والصفحة المنشورة: https://elsayedabosama1-cmyk.github.io/policies/amaan.html
+          RDME
+
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git add -A
+          git commit -q -m "consolidate: one project (parent 1.1.9 + child 0.2.10 + backend), no binaries in git, wrappers in place"
+          git merge -s ours origin/main -m "keep main's history; content comes from the consolidated tree"
+          git push origin HEAD:main
+          echo "pushed"
+          git log --oneline -3
