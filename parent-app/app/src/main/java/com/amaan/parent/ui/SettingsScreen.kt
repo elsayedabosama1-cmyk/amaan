@@ -41,6 +41,9 @@ import com.amaan.parent.crypto.DeviceKeys
 import com.amaan.parent.data.RepoState
 import com.amaan.parent.data.Store
 
+/** Where the server field points on a fresh install: the live relay. */
+private const val DEFAULT_SERVER_URL = "https://amaan-backend.elsayedabosama1.workers.dev"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -56,7 +59,7 @@ fun SettingsScreen(
     onDeleteAccount: () -> Unit,
     onAddChild: () -> Unit
 ) {
-    var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
+    var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl.ifBlank { DEFAULT_SERVER_URL }) }
     var name by remember(state.deviceName) { mutableStateOf(state.deviceName) }
     var style by remember(state.styleUrl) { mutableStateOf(state.styleUrl) }
     var confirmReset by remember { mutableStateOf(false) }
