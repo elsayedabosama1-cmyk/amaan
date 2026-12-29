@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalUriHandler
 import com.amaan.parent.crypto.DeviceKeys
 import com.amaan.parent.data.RepoState
 import com.amaan.parent.data.Store
@@ -64,6 +65,7 @@ fun SettingsScreen(
     var style by remember(state.styleUrl) { mutableStateOf(state.styleUrl) }
     var confirmReset by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
 
     Scaffold(
         topBar = {
@@ -102,6 +104,11 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                TextButton(onClick = {
+                    uriHandler.openUri("https://elsayed-app-support.github.io/policies/amaan.html")
+                }) {
+                    Text("سياسة الخصوصية المنشورة")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { onSaveUrl(url) },
