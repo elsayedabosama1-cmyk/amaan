@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">أمان للأب</string>
+    <string name="channel_alerts">تنبيهات النطاق والأحداث</string>
+    <string name="channel_alerts_desc">إشعار فوري لما يوصل تنبيه نطاق أو صورة أو حدث من موبايل الابنة</string>
+    <string name="channel_sync">الاتصال بخادم أمان</string>
+    <string name="channel_sync_desc">إشعار ثابت بيبين إن التطبيق متصل ومستقبل الأحداث</string>
+    <string name="sync_title">أمان شغّال</string>
+    <string name="sync_text">متصل بموبايل الابنة. الأحداث بتوصلك لحظة بلحظة.</string>
+</resources>

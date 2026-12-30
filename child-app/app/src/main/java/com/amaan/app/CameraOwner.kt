@@ -139,10 +139,19 @@ class CameraOwner(
         return false
     }
 
-    /** Frees the camera from wherever it is, ERROR included. The only place that unbinds. */
+    /**
+     * Frees the camera from wherever it is, ERROR included. The only place that unbinds, except
+     * after a failure: [fail] already closed the hardware, so releasing from ERROR only clears it.
+     */
     fun release() {
         if (state == State.IDLE) {
             kind = null
+            return
+        }
+        if (state == State.ERROR) {
+            kind = null
+            state = State.IDLE
+            log("idle after error")
             return
         }
         state = State.RELEASING
