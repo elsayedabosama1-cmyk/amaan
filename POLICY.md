@@ -69,6 +69,8 @@ This file is generated. The general framework and the app section are copied ver
 
 ## أمان (الأب والطفل) — `com.amaan.app · com.amaan.parent` — قيد التجهيز
 
+**المستودع على GitHub:** [elsayedabosama1-cmyk/amaan](https://github.com/elsayedabosama1-cmyk/amaan)
+
 **التطبيق في سطر:** تطبيق عائلي بيتثبت على جهازين: جهاز متابَع و جهاز ولي الأمر، والبيانات بتمر بينهم عن طريق سيرفر وسيط.
 
 **البيانات اللي بيجمعها:** من الجهاز المتابَع: حالة الجهاز (بطارية وشحن وقفل الشبكة)، والموقع مع وقته، وصور عند الطلب، وتنبيهات الخروج من نطاق أو إيقاف الحماية. من جهاز ولي الأمر: اسم الجهاز ومعرّفات الربط وعنوان السيرفر الوسيط.
@@ -145,6 +147,8 @@ The framework is identical everywhere. Only the app section changes, and every a
 ---
 
 ## Amaan (family safety) — `com.amaan.app · com.amaan.parent` — In preparation
+
+**Repository on GitHub:** [elsayedabosama1-cmyk/amaan](https://github.com/elsayedabosama1-cmyk/amaan)
 
 **The app in one line:** A family app installed on two devices, a monitored device and a guardian device, with data passing between them through a relay server.
 
