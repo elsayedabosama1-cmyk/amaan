@@ -20,6 +20,8 @@ data class RepoState(
     val socketConnected: Boolean = false,
     val sync: SyncHealth = SyncHealth(),
     val children: List<RepoLogic.Child> = emptyList(),
+    /** Protection state returned by the relay; never inferred from a last-seen timestamp locally. */
+    val protection: Protection = Protection.EMPTY,
     /**
      * Cached profile picture per device id, as a local file path. Filled by the repository from the
      * avatar cache, never fetched by the screens themselves.
