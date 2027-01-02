@@ -71,6 +71,37 @@ function json(body, status = 200, extra = {}) {
   });
 }
 
+/** Read at most the route's declared limit, including chunked bodies without Content-Length. */
+async function readBodyLimited(request, limit) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > limit) return { tooLarge: true };
+  if (!request.body) return { bytes: new Uint8Array(0), tooLarge: false };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, tooLarge: false };
+}
+
 function b64uToBytes(s) {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
   const b64 = (s + pad).replace(/-/g, "+").replace(/_/g, "/");
@@ -339,7 +370,8 @@ async function handleRequest(request, env, ctx) {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
         return json({ ok: !!(row && row.ok === 1), service: "amaan-backend", db: "ok", time: nowMs() });
       } catch (e) {
-        return json({ ok: false, service: "amaan-backend", db: "error", detail: String(e && e.message ? e.message : e) }, 503);
+        console.error("amaan_health_database_error", e);
+        return json({ ok: false, service: "amaan-backend", db: "error" }, 503);
       }
     }
 
@@ -350,18 +382,17 @@ async function handleRequest(request, env, ctx) {
       return json({ error: "photos_are_live_only", message: "photos are delivered live and never stored" }, 410);
     }
 
-    const isWrite = request.method !== "GET";
-    const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
-    // A photo is the only route allowed a large body; everything else is a small JSON document and
-    // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
-    // limit and turn a client mistake into a 500.
-    // The avatar route carries an image, not JSON, so it gets the avatar ceiling instead of the
-    // small JSON one; anything above it is refused before the handler ever runs.
+    // A photo is the only route allowed a large body. Enforce the limit while streaming, not
+    // after arrayBuffer() has already allocated an attacker-controlled amount of memory.
     const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : path === "/v1/avatar" ? MAX_AVATAR_BYTES : MAX_JSON_BYTES;
-    if (bodyBytes.length > bodyLimit) {
+    const read = request.method === "GET"
+      ? { bytes: new Uint8Array(0), tooLarge: false }
+      : await readBodyLimited(request, bodyLimit);
+    if (read.tooLarge) {
       const tooLarge = path === "/v1/photo" ? "photo_too_large" : path === "/v1/avatar" ? "avatar_too_large" : "payload_too_large";
       return json({ error: tooLarge, max: bodyLimit }, 413);
     }
+    const bodyBytes = read.bytes;
 
     if (path === "/v1/register") return await register(request, env, bodyBytes);
     if (path === "/v1/pair/claim") return await claimPairing(request, env, bodyBytes);
@@ -427,7 +458,8 @@ async function handleRequest(request, env, ctx) {
         return json({ error: "not_found" }, 404);
     }
   } catch (e) {
-    return json({ error: "server_error", detail: String(e && e.message ? e.message : e) }, 500);
+    console.error("amaan_request_failed", { path, error: String(e && e.message ? e.message : e) });
+    return json({ error: "server_error" }, 500);
   }
 }
 
