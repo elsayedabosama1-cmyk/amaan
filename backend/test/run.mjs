@@ -1452,5 +1452,168 @@ function jpegBytes(n, seed = 1) {
   check("deletion: no row survives for either device of the deleted household", leftByDevice.length === 0, JSON.stringify(leftByDevice));
 }
 
+// ------------------------------------------- 34. relink: replacing a child's phone
+// A parent asks for a code, the new phone presents it, and the new phone stays revoked until a
+// parent approves. Approval hands the child's history to the new phone; a rejection removes the
+// phone that was waiting and leaves the old one exactly as it was.
+{
+  const hh = await household();
+  const oldPhone = await device();
+  await call(oldPhone, "POST", "/v1/register", { role: "child", name: "هاتف قديم", pubkey: oldPhone.pubkey });
+  await call(oldPhone, "POST", "/v1/pair/claim", { code: hh.code });
+
+  // History that belongs to the child rather than to the handset.
+  await call(oldPhone, "POST", "/v1/apps", { apps: [{ package: "com.relink.one", label: "واحد" }] });
+  const blockCmd = await sendCommand(hh.parent, { device_id: oldPhone.id, type: "block", payload: { package: "com.relink.one" } });
+  await call(oldPhone, "POST", "/v1/command/state", { id: blockCmd.body.id, state: "active" });
+  await call(hh.parent, "GET", "/v1/protection");
+  const oldProtection = db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(oldPhone.id).n;
+
+  // --- the request
+  const req = await call(hh.parent, "POST", "/v1/relink/request", { device_id: oldPhone.id });
+  check("relink: the parent gets a code", req.status === 201 && /^[A-Z0-9]{8}$/.test(req.body.code || ""), JSON.stringify(req.body));
+  const life = req.body.expires_at - Date.now();
+  check("relink: the code lives for an hour", life > 59 * 60 * 1000 && life <= 60 * 60 * 1000, String(life));
+  check("relink: the code is not in pair_codes",
+    db.prepare("SELECT COUNT(*) AS n FROM pair_codes WHERE code = ?").get(req.body.code).n === 0);
+  const again = await call(hh.parent, "POST", "/v1/relink/request", { device_id: oldPhone.id });
+  check("relink: a second open request is refused", again.status === 409 && again.body.error === "already_relinking", JSON.stringify(again.body));
+  const byChild = await call(oldPhone, "POST", "/v1/relink/request", { device_id: oldPhone.id });
+  check("relink: a child cannot ask for a relink", byChild.status === 403 && byChild.body.error === "parent_only", JSON.stringify(byChild.body));
+  const otherHousehold = await call(hh.parent, "POST", "/v1/relink/request", { device_id: revChild.id });
+  check("relink: another household's device is refused", otherHousehold.status === 403 && otherHousehold.body.error === "not_your_device", JSON.stringify(otherHousehold.body));
+
+  // --- the new phone presents the code
+  const newPhone = await device();
+  await call(newPhone, "POST", "/v1/register", { role: "child", name: "هاتف جديد", pubkey: newPhone.pubkey });
+  const claim = await call(newPhone, "POST", "/v1/pair/claim", { code: req.body.code });
+  check("relink: the new phone waits for approval",
+    claim.status === 200 && claim.body.relink === "awaiting_approval" && claim.body.household_id === hh.householdId,
+    JSON.stringify(claim.body));
+  const claimedRow = db.prepare("SELECT household_id, revoked_at FROM devices WHERE id = ?").get(newPhone.id);
+  check("relink: the claim does not pair the phone", claimedRow.household_id === null, JSON.stringify(claimedRow));
+  check("relink: the waiting phone is revoked", claimedRow.revoked_at !== null, JSON.stringify(claimedRow));
+  const blocked = await call(newPhone, "GET", "/v1/command/next");
+  check("relink: a waiting phone can do nothing", blocked.status === 403 && blocked.body.error === "device_revoked", JSON.stringify(blocked.body));
+
+  // The code is single use: a second phone presenting it is refused, and stays unpaired.
+  const thief = await device();
+  await call(thief, "POST", "/v1/register", { role: "child", name: "متطفل", pubkey: thief.pubkey });
+  const secondClaim = await call(thief, "POST", "/v1/pair/claim", { code: req.body.code });
+  check("relink: a claimed code cannot be claimed again", secondClaim.status === 409 && secondClaim.body.error === "code_used", JSON.stringify(secondClaim.body));
+  check("relink: the refused phone is not paired",
+    db.prepare("SELECT household_id FROM devices WHERE id = ?").get(thief.id).household_id === null);
+  // ...and it is not a pairing code either: it never binds a device by itself.
+  check("relink: no binding was written for the waiting phone",
+    db.prepare("SELECT COUNT(*) AS n FROM device_bindings WHERE device_id = ?").get(newPhone.id).n === 0);
+
+  // --- what the parent sees
+  const list = await call(hh.parent, "GET", "/v1/relink");
+  check("relink: the parent sees the pending claim",
+    list.status === 200 && list.body.relinks.some((x) => x.status === "claimed" && x.device_id === oldPhone.id && x.new_device_name === "هاتف جديد"),
+    JSON.stringify(list.body));
+  const forOne = await call(hh.parent, "GET", `/v1/relink?device_id=${oldPhone.id}`);
+  check("relink: the list filters by device", forOne.status === 200 && forOne.body.relinks.length === 1, JSON.stringify(forOne.body));
+  const stranger = await call(revParent, "GET", "/v1/relink");
+  check("relink: another household sees none of it",
+    stranger.status === 200 && !stranger.body.relinks.some((x) => x.id === req.body.id), JSON.stringify(stranger.body));
+  const strangerDecides = await call(revParent, "POST", "/v1/relink/approve", { id: req.body.id });
+  check("relink: another household cannot decide", strangerDecides.status === 403 && strangerDecides.body.error === "not_your_device", JSON.stringify(strangerDecides.body));
+
+  // --- a second parent of the same household may decide, not only the one who asked
+  const secondParent = await device();
+  db.prepare("INSERT INTO devices (id, household_id, role, name, created_at) VALUES (?, ?, 'parent', ?, ?)")
+    .run(secondParent.id, hh.householdId, "الأم", Date.now());
+  db.prepare("INSERT INTO device_keys (device_id, pubkey, created_at) VALUES (?, ?, ?)")
+    .run(secondParent.id, JSON.stringify(secondParent.pubkey), Date.now());
+  const approved = await call(secondParent, "POST", "/v1/relink/approve", { id: req.body.id });
+  check("relink: the other parent can approve", approved.status === 200 && approved.body.status === "done", JSON.stringify(approved.body));
+
+  // --- the handover
+  const newRow = db.prepare("SELECT household_id, role, name, revoked_at FROM devices WHERE id = ?").get(newPhone.id);
+  check("relink: the new phone joins the household",
+    newRow.household_id === hh.householdId && newRow.role === "child" && newRow.revoked_at === null, JSON.stringify(newRow));
+  check("relink: it keeps the child's name", newRow.name === "هاتف قديم", JSON.stringify(newRow));
+  check("relink: the old phone is revoked",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(oldPhone.id).revoked_at !== null);
+  check("relink: the app list moved to the new phone",
+    db.prepare("SELECT COUNT(*) AS n FROM device_apps WHERE device_id = ?").get(newPhone.id).n === 1 &&
+      db.prepare("SELECT COUNT(*) AS n FROM device_apps WHERE device_id = ?").get(oldPhone.id).n === 0);
+  check("relink: the block state moved to the new phone",
+    db.prepare("SELECT COUNT(*) AS n FROM command_states WHERE device_id = ?").get(newPhone.id).n === 1 &&
+      db.prepare("SELECT COUNT(*) AS n FROM command_states WHERE device_id = ?").get(oldPhone.id).n === 0);
+  check("relink: the protection history moved to the new phone",
+    oldProtection > 0 &&
+      db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(newPhone.id).n === oldProtection &&
+      db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(oldPhone.id).n === 0);
+  const live = await call(newPhone, "GET", "/v1/command/next");
+  check("relink: the new phone works after approval", live.status === 204 || live.status === 200, String(live.status));
+  const kids = await call(hh.parent, "GET", "/v1/children");
+  check("relink: the parent sees the new phone and not the old one",
+    kids.body.children.some((c) => c.id === newPhone.id) && !kids.body.children.some((c) => c.id === oldPhone.id),
+    JSON.stringify(kids.body.children.map((c) => c.id)));
+  const decidedAgain = await call(hh.parent, "POST", "/v1/relink/approve", { id: req.body.id });
+  check("relink: a decided request cannot be decided twice",
+    decidedAgain.status === 404 || (decidedAgain.status === 409 && decidedAgain.body.error === "nothing_to_decide"),
+    JSON.stringify(decidedAgain.body));
+
+  // --- rejection removes the phone that was waiting, and nothing else
+  const hh2 = await household();
+  const old2 = await device();
+  await call(old2, "POST", "/v1/register", { role: "child", name: "طفل الرفض", pubkey: old2.pubkey });
+  await call(old2, "POST", "/v1/pair/claim", { code: hh2.code });
+  await call(old2, "POST", "/v1/apps", { apps: [{ package: "com.relink.two", label: "اتنين" }] });
+  const req2 = await call(hh2.parent, "POST", "/v1/relink/request", { device_id: old2.id });
+  const new2 = await device();
+  await call(new2, "POST", "/v1/register", { role: "child", name: "هاتف مرفوض", pubkey: new2.pubkey });
+  await call(new2, "POST", "/v1/pair/claim", { code: req2.body.code });
+  const rejected = await call(hh2.parent, "POST", "/v1/relink/reject", { id: req2.body.id });
+  check("relink: rejection answers cancelled", rejected.status === 200 && rejected.body.status === "cancelled", JSON.stringify(rejected.body));
+  check("relink: rejection removes the waiting phone",
+    db.prepare("SELECT COUNT(*) AS n FROM devices WHERE id = ?").get(new2.id).n === 0);
+  check("relink: rejection leaves the old phone alone",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(old2.id).revoked_at === null);
+  check("relink: rejection leaves the child's apps where they were",
+    db.prepare("SELECT COUNT(*) AS n FROM device_apps WHERE device_id = ?").get(old2.id).n === 1);
+  const reRegister = await call(new2, "POST", "/v1/register", { role: "child", name: "بعد الرفض", pubkey: new2.pubkey });
+  check("relink: a rejected phone can register cleanly again", reRegister.status === 201, JSON.stringify(reRegister.body));
+
+  // --- cancel works before anyone claims, and an expired code is refused
+  const hh3 = await household();
+  const old3 = await device();
+  await call(old3, "POST", "/v1/register", { role: "child", name: "طفل الإلغاء", pubkey: old3.pubkey });
+  await call(old3, "POST", "/v1/pair/claim", { code: hh3.code });
+  const req3 = await call(hh3.parent, "POST", "/v1/relink/request", { device_id: old3.id });
+  const cancelled = await call(hh3.parent, "POST", "/v1/relink/cancel", { device_id: old3.id });
+  check("relink: cancelling an open request succeeds", cancelled.status === 200 && cancelled.body.ok === true, JSON.stringify(cancelled.body));
+  const noOpen = await call(hh3.parent, "POST", "/v1/relink/cancel", { device_id: old3.id });
+  check("relink: cancelling twice is no_relink", noOpen.status === 404 && noOpen.body.error === "no_relink", JSON.stringify(noOpen.body));
+  const req4 = await call(hh3.parent, "POST", "/v1/relink/request", { device_id: old3.id });
+  check("relink: a cancelled request can be replaced", req4.status === 201, JSON.stringify(req4.body));
+  db.prepare("UPDATE relink_requests SET expires_at = ? WHERE id = ?").run(Date.now() - 1000, req4.body.id);
+  const latePhone = await device();
+  await call(latePhone, "POST", "/v1/register", { role: "child", name: "متأخر", pubkey: latePhone.pubkey });
+  const expired = await call(latePhone, "POST", "/v1/pair/claim", { code: req4.body.code });
+  check("relink: an expired code is refused", expired.status === 410 && expired.body.error === "code_expired", JSON.stringify(expired.body));
+  check("relink: an expired code leaves the phone unpaired",
+    db.prepare("SELECT household_id FROM devices WHERE id = ?").get(latePhone.id).household_id === null);
+
+  // --- a reinstalled phone that kept its key needs no approval
+  const hh4 = await household();
+  const old4 = await device();
+  await call(old4, "POST", "/v1/register", { role: "child", name: "طفل نفس المفتاح", pubkey: old4.pubkey });
+  await call(old4, "POST", "/v1/pair/claim", { code: hh4.code });
+  const req5 = await call(hh4.parent, "POST", "/v1/relink/request", { device_id: old4.id });
+  const sameKeyPhone = { id: crypto.randomUUID(), kp: old4.kp, pubkey: old4.pubkey };
+  await call(sameKeyPhone, "POST", "/v1/register", { role: "child", name: "نفس الجهاز", pubkey: sameKeyPhone.pubkey });
+  const sameKeyClaim = await call(sameKeyPhone, "POST", "/v1/pair/claim", { code: req5.body.code });
+  check("relink: the same key finishes without approval",
+    sameKeyClaim.status === 200 && sameKeyClaim.body.relink === "done", JSON.stringify(sameKeyClaim.body));
+  check("relink: the same-key phone is live",
+    db.prepare("SELECT household_id, revoked_at FROM devices WHERE id = ?").get(sameKeyPhone.id).household_id === hh4.householdId);
+  check("relink: the same-key phone replaced the old one",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(old4.id).revoked_at !== null);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

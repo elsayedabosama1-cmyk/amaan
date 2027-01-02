@@ -460,6 +460,16 @@ async function handleRequest(request, env, ctx) {
         return await storageStats(env, device);
       case "/v1/household":
         return await householdBoth(env, device);
+      case "/v1/relink":
+        return await relinkStatus(request, env, device, url);
+      case "/v1/relink/request":
+        return await relinkRequest(request, env, device, bodyBytes);
+      case "/v1/relink/cancel":
+        return await relinkCancel(request, env, device, bodyBytes);
+      case "/v1/relink/approve":
+        return await relinkDecide(request, env, device, bodyBytes, true);
+      case "/v1/relink/reject":
+        return await relinkDecide(request, env, device, bodyBytes, false);
       case "/v1/device/revoke":
         return await revokeDevice(request, env, device, bodyBytes);
       case "/v1/device":
@@ -567,6 +577,14 @@ async function claimPairing(request, env, bodyBytes) {
   const device = await deviceRow(env, auth.deviceId);
   if (!device) return json({ error: "unknown_device" }, 401);
   if (device.role !== "child") return json({ error: "child_only" }, 403);
+
+  // A relink code is its own kind, and it is checked before any pair code: presenting one here puts
+  // the new phone in front of a parent for approval, and never pairs it into the household. The
+  // code is not in pair_codes at all, so it can never be spent as a pairing code either.
+  const relink = await env.DB.prepare(
+    "SELECT id, household_id, old_device_id, requested_by, code, status, expires_at FROM relink_requests WHERE code = ?",
+  ).bind(code).first();
+  if (relink) return await claimRelink(env, relink, device);
 
   const row = await env.DB.prepare("SELECT household_id, used_at, expires_at FROM pair_codes WHERE code = ?").bind(code).first();
   if (!row) return json({ error: "bad_code" }, 404);
@@ -819,6 +837,210 @@ async function revokeDevice(request, env, device, bodyBytes) {
   if (target.revoked_at) return json({ ok: true, revoked: true, already: true }, 200);
   await unbindDevice(env, device.household_id, target, device.id);
   return json({ ok: true, revoked: true }, 200);
+}
+
+/* ------------------------------------------------------------------ relink */
+
+/**
+ * Replacing a child's phone without losing the household.
+ *
+ * The parent asks for a code, the new phone presents it, and from that moment the new phone is
+ * revoked: until a parent approves, it can read nothing and send nothing. Approval moves the
+ * history that belongs to the child — protection state, pictures, the app list, block state — onto
+ * the new device, revokes the old one, and leaves every other device of the household untouched.
+ *
+ * Two deliberate differences from the deployed bundle, both from the review of this route:
+ *  - the code lives in relink_requests only, never in pair_codes, is single use, and lasts an hour.
+ *    The bundle wrote it into pair_codes with a 24-hour life, which made one code serve as both a
+ *    relink and a pairing code, and let the same code be presented again after a claim.
+ *  - the claim does not bind the device into the household. The bundle bound it first and revoked
+ *    it after, which left a revoked member behind whenever approval never came.
+ */
+const RELINK_WINDOW_MS = 60 * 60 * 1000;
+
+/** The new phone presents the relink code. It leaves revoked, waiting for a parent. */
+async function claimRelink(env, relink, device) {
+  if (device.household_id) return json({ error: "already_paired" }, 409);
+  const now = nowMs();
+  if (Number(relink.expires_at) <= now) return json({ error: "code_expired" }, 410);
+  if (relink.status !== "waiting") return json({ error: "code_used" }, 409);
+
+  // One statement reserves the code, so two phones presenting it at once cannot both win.
+  const reserved = await env.DB.prepare(
+    "UPDATE relink_requests SET status = 'claimed', new_device_id = ?, same_key = 0, claimed_at = ? " +
+      "WHERE id = ? AND status = 'waiting' AND expires_at >= ?",
+  ).bind(device.id, now, relink.id, now).run();
+  if (!reserved.meta || reserved.meta.changes !== 1) return json({ error: "code_used" }, 409);
+
+  // A reinstall on the same handset keeps the same key. Nobody needs to approve a phone that is
+  // already this child's phone, so that case finishes here.
+  const oldKey = await env.DB.prepare("SELECT pubkey FROM device_keys WHERE device_id = ?").bind(relink.old_device_id).first();
+  const newKey = await env.DB.prepare("SELECT pubkey FROM device_keys WHERE device_id = ?").bind(device.id).first();
+  if (oldKey && newKey && oldKey.pubkey === newKey.pubkey) {
+    await finishRelink(env, relink, device.id, true, now);
+    return json({ household_id: relink.household_id, relink: "done" }, 200);
+  }
+
+  await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").bind(now, device.id).run();
+  await audit(env, relink.household_id, device.id, "relink_claimed", relink.old_device_id, { request: relink.id });
+  return json({ household_id: relink.household_id, relink: "awaiting_approval" }, 200);
+}
+
+/**
+ * The handover itself. History that belongs to the child follows the child's new phone; rows that
+ * are the old handset's own (its locations, its queued commands) are left behind and die with it.
+ */
+async function finishRelink(env, relink, newDeviceId, sameKey, now) {
+  const old = await env.DB.prepare("SELECT id, name, role FROM devices WHERE id = ?").bind(relink.old_device_id).first();
+  const stmts = [
+    // The new phone becomes this child: same household, same role, same name, working again.
+    env.DB.prepare("UPDATE devices SET household_id = ?, role = ?, name = ?, revoked_at = NULL WHERE id = ?")
+      .bind(relink.household_id, old ? old.role : "child", old ? old.name : null, newDeviceId),
+    env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?").bind(now, relink.old_device_id),
+    env.DB.prepare("UPDATE device_bindings SET revoked_at = ? WHERE device_id = ? AND household_id = ? AND revoked_at IS NULL")
+      .bind(now, relink.old_device_id, relink.household_id),
+    env.DB.prepare("INSERT INTO device_bindings (id, household_id, device_id, bound_at) VALUES (?, ?, ?, ?)")
+      .bind(newId("bind"), relink.household_id, newDeviceId, now),
+    env.DB.prepare("UPDATE relink_requests SET status = 'done', new_device_id = ?, same_key = ?, decided_at = ? WHERE id = ?")
+      .bind(newDeviceId, sameKey ? 1 : 0, now, relink.id),
+    // The child's history, not the handset's.
+    env.DB.prepare("UPDATE protection_events SET device_id = ? WHERE device_id = ?").bind(newDeviceId, relink.old_device_id),
+    env.DB.prepare("UPDATE command_states SET device_id = ? WHERE device_id = ?").bind(newDeviceId, relink.old_device_id),
+    // Primary keys are (device_id, package) and device_id, so clear the new phone's own rows first.
+    env.DB.prepare("DELETE FROM device_apps WHERE device_id = ?").bind(newDeviceId),
+    env.DB.prepare("UPDATE device_apps SET device_id = ? WHERE device_id = ?").bind(newDeviceId, relink.old_device_id),
+    env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(newDeviceId),
+    env.DB.prepare("UPDATE avatars SET device_id = ? WHERE device_id = ?").bind(newDeviceId, relink.old_device_id),
+    // The old handset's queued actions would run on a phone that is no longer this child.
+    env.DB.prepare("UPDATE commands SET acked_at = ?, status = 'cancelled' WHERE device_id = ? AND acked_at IS NULL")
+      .bind(now, relink.old_device_id),
+  ];
+  await env.DB.batch(stmts);
+  await audit(env, relink.household_id, relink.requested_by, "relink_done", relink.old_device_id, {
+    new_device: newDeviceId,
+    same_key: !!sameKey,
+  });
+  await householdEvent(env, relink.household_id, newDeviceId, "relink_done", "تم ربط الجهاز من جديد");
+}
+
+/** POST /v1/relink/request — the parent asks for a code for one of its children's devices. */
+async function relinkRequest(request, env, device, bodyBytes) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const body = parseJson(bodyBytes) || {};
+  const targetId = String(body.device_id || "");
+  if (!targetId) return json({ error: "bad_request" }, 400);
+  const target = await deviceRow(env, targetId);
+  if (!target) return json({ error: "unknown_device" }, 404);
+  if (!target.household_id || target.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
+  if (target.role !== "child") return json({ error: "bad_target" }, 400);
+  if (target.revoked_at) return json({ error: "device_revoked" }, 409);
+
+  const now = nowMs();
+  const open = await env.DB.prepare(
+    "SELECT id, code, expires_at FROM relink_requests WHERE household_id = ? AND old_device_id = ? " +
+      "AND status IN ('waiting','claimed') AND expires_at > ?",
+  ).bind(device.household_id, targetId, now).first();
+  if (open) {
+    return json({ error: "already_relinking", id: open.id, code: open.code, expires_at: Number(open.expires_at) }, 409);
+  }
+
+  const code = newPairCode();
+  const id = newId("relink");
+  const expiresAt = now + RELINK_WINDOW_MS;
+  await env.DB.prepare(
+    "INSERT INTO relink_requests (id, household_id, old_device_id, requested_by, code, status, created_at, expires_at) " +
+      "VALUES (?, ?, ?, ?, ?, 'waiting', ?, ?)",
+  ).bind(id, device.household_id, targetId, device.id, code, now, expiresAt).run();
+  await audit(env, device.household_id, device.id, "relink_requested", targetId, { request: id });
+  await householdEvent(env, device.household_id, targetId, "relink_requested", "ولي الأمر طلب إعادة ربط الجهاز");
+  return json({ id, code, expires_at: expiresAt }, 201);
+}
+
+/** POST /v1/relink/cancel — the parent withdraws a request, before or after the new phone claimed it. */
+async function relinkCancel(request, env, device, bodyBytes) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const body = parseJson(bodyBytes) || {};
+  const targetId = String(body.device_id || "");
+  if (!targetId) return json({ error: "bad_request" }, 400);
+  const open = await env.DB.prepare(
+    "SELECT id, household_id, old_device_id, new_device_id, code FROM relink_requests " +
+      "WHERE household_id = ? AND old_device_id = ? AND status IN ('waiting','claimed')",
+  ).bind(device.household_id, targetId).first();
+  if (!open) return json({ error: "no_relink" }, 404);
+  await cancelRelink(env, open, device.id, "relink_cancelled");
+  return json({ ok: true }, 200);
+}
+
+/**
+ * A cancelled or rejected claim leaves no trace of the phone that was waiting: its rows go through
+ * the same purge a deleted device goes through. The audit row is the household's record of it.
+ */
+async function cancelRelink(env, relink, actorDeviceId, action) {
+  await audit(env, relink.household_id, actorDeviceId, action, relink.old_device_id, { request: relink.id });
+  // Closed first, so a second cancel or a second claim finds nothing open even before the purge.
+  await env.DB.prepare("UPDATE relink_requests SET status = 'cancelled', decided_at = ? WHERE id = ?")
+    .bind(nowMs(), relink.id)
+    .run();
+  await purgePendingDevice(env, relink);
+}
+
+async function purgePendingDevice(env, relink) {
+  if (!relink.new_device_id) return;
+  await env.DB.batch(purgeDevice(env, { id: relink.new_device_id, household_id: relink.household_id }, "device"));
+}
+
+/** GET /v1/relink[?device_id=] — what is waiting for a parent's decision. */
+async function relinkStatus(request, env, device, url) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ relinks: [] }, 200);
+  const targetId = url.searchParams.get("device_id") || "";
+  const rows = await env.DB.prepare(
+    "SELECT r.id, r.old_device_id, r.status, r.created_at, r.expires_at, r.claimed_at, r.new_device_id, r.same_key, " +
+      "d.name AS new_name FROM relink_requests r LEFT JOIN devices d ON d.id = r.new_device_id " +
+      "WHERE r.household_id = ? AND r.status IN ('waiting','claimed')" + (targetId ? " AND r.old_device_id = ?" : ""),
+  ).bind(...(targetId ? [device.household_id, targetId] : [device.household_id])).all();
+  return json({
+    relinks: (rows.results || []).map((r) => ({
+      id: r.id,
+      device_id: r.old_device_id,
+      status: r.status,
+      since: Number(r.created_at),
+      expires_at: Number(r.expires_at),
+      claimed_at: r.claimed_at === null || r.claimed_at === undefined ? null : Number(r.claimed_at),
+      new_device_name: r.new_name || null,
+      same_key: r.same_key === null || r.same_key === undefined ? null : !!r.same_key,
+    })),
+  }, 200);
+}
+
+/**
+ * POST /v1/relink/approve | /v1/relink/reject — any parent of the household decides, not only the
+ * one that asked: the other parent may be the one holding the phone when the code arrives.
+ */
+async function relinkDecide(request, env, device, bodyBytes, approve) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const body = parseJson(bodyBytes) || {};
+  const id = String(body.id || "");
+  if (!id) return json({ error: "bad_request" }, 400);
+  const relink = await env.DB.prepare(
+    "SELECT id, household_id, old_device_id, requested_by, code, status, new_device_id FROM relink_requests WHERE id = ?",
+  ).bind(id).first();
+  if (!relink) return json({ error: "unknown_relink" }, 404);
+  if (relink.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
+  if (relink.status !== "claimed" || !relink.new_device_id) return json({ error: "nothing_to_decide" }, 409);
+  const now = nowMs();
+  if (approve) {
+    await finishRelink(env, relink, relink.new_device_id, false, now);
+    return json({ ok: true, status: "done" }, 200);
+  }
+  await cancelRelink(env, relink, device.id, "relink_rejected");
+  return json({ ok: true, status: "cancelled" }, 200);
 }
 
 /**
