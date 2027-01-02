@@ -1220,6 +1220,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_DAYS = {
   locations: 30,
   events: 90,
+  protection_events: 90,
   photos: 7,
   commands: 30,
 };
@@ -1261,6 +1262,10 @@ async function runRetention(env) {
   const results = [];
   results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
   results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
+  results.push([
+    "protection_events",
+    await purge(env, "protection_events", "id", "ts", now - RETENTION_DAYS.protection_events * DAY_MS),
+  ]);
   results.push([
     "commands",
     await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
