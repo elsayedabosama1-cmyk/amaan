@@ -833,7 +833,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const res = await requestAndSweep();
   check(
     "lazy: a request with no previous sweep runs it, and the response is still a healthy 200",
-    res.status === 200 && sweepRows() === 5 && markerRows() === 1,
+    res.status === 200 && sweepRows() === 6 && markerRows() === 1,
     `status=${res.status} runs=${sweepRows()} markers=${markerRows()}`,
   );
 
@@ -853,7 +853,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await requestAndSweep();
   check(
     "lazy: once 24h have passed, the next request sweeps again",
-    sweepRows() === afterFirst + 5,
+    sweepRows() === afterFirst + 6,
     `runs=${sweepRows()} expected=${afterFirst + 6}`,
   );
 
@@ -864,7 +864,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await Promise.all(pending);
   check(
     "lazy: five concurrent requests sweep once, not five times",
-    sweepRows() === 5 && markerRows() === 1,
+    sweepRows() === 6 && markerRows() === 1,
     `runs=${sweepRows()} markers=${markerRows()}`,
   );
 }
