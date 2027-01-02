@@ -85,7 +85,8 @@ fun HomeScreen(
     onRefresh: () -> Unit,
     onOpenPhoto: (String?) -> Unit,
     onAddChild: () -> Unit,
-    onAvatarPicked: (ByteArray, String?) -> Unit
+    onAvatarPicked: (ByteArray, String?) -> Unit,
+    onOpenProtection: () -> Unit
 ) {
     // Which device the next picked picture belongs to: null is the parent's own account, a child id
     // is that child's card. The picker itself needs no permission on the gallery.
@@ -129,6 +130,9 @@ fun HomeScreen(
             state = state,
             childCount = kids.size
         )
+        // Its own section, above the children: protection is a state of the household, not a line
+        // inside one child's card.
+        ProtectionSection(state = state, onOpen = onOpenProtection)
         ChildrenSection(
             kids = kids,
             avatars = state.avatars,
@@ -436,7 +440,9 @@ private fun ChildCard(
                     Text(child.name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = DesignColors.Navy)
                     Text("جهاز الطفل المرتبط", fontSize = 11.sp, color = DesignColors.MutedText)
                 }
-                StatusPill(online = child.lastSeenAt > 0)
+                // Connected means reachable now, not "reported once": a device silent for longer
+                // than the beacon window is shown as disconnected (ChildViews.connected).
+                StatusPill(online = ChildViews.connected(child, System.currentTimeMillis() / 1000L))
             }
 
             Box(
@@ -631,7 +637,11 @@ private fun AlertRow(
 /* ------------------------------------------------------------ shared bits */
 
 @Composable
-private fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
+/**
+ * The small heading above a section. `internal`, not `private`: the protection section lives in its
+ * own file and draws the same heading, and a second copy of it would drift from this one.
+ */
+internal fun SectionTitle(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically

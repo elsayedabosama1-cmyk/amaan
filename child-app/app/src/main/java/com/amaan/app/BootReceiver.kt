@@ -34,6 +34,9 @@ class BootReceiver : BroadcastReceiver() {
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
         }
         GuardWatchdog.schedule(ctx, afterMs = FIRST_ALARM_MS)
+        // A block outlives a reboot: the store says what is still in force, and the monitor comes
+        // back even if the guard service itself is refused a start.
+        if (!AppBlockStore(ctx).isEmpty()) BlockService.start(ctx)
     }
 
     private companion object {

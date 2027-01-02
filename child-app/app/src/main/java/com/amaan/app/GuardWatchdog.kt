@@ -49,24 +49,40 @@ object GuardWatchdog {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val at = SystemClock.elapsedRealtime() + afterMs
         val pi = pending(ctx)
-        runCatching {
+        // The flag the screen reads. It is set only when the system actually took the alarm: a
+        // watchdog that was refused and a watchdog that is armed look the same from the outside, and
+        // the difference is exactly whether protection comes back after a kill.
+        val armed = runCatching {
             if (Build.VERSION.SDK_INT >= 31 && am.canScheduleExactAlarms()) {
                 am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
             } else {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
             }
-        }
+            true
+        }.getOrDefault(false)
+        Settings(ctx).watchdogArmed = armed
+        // The alarm is the path that works only when the exact-alarm permission is granted; the
+        // periodic work below is the path that keeps trying when it is not. Both are armed together.
+        GuardRevive.schedule(ctx)
     }
 
     fun cancel(ctx: Context) {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         runCatching { am.cancel(pending(ctx)) }
+        Settings(ctx).watchdogArmed = false
+        GuardRevive.cancel(ctx)
     }
 }
 
 class WatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent?) {
-        if (!ConsentStore(ctx).isActive) return
+        // A stale or withdrawn acceptance stops everything here too: this receiver is the one thing
+        // that keeps coming back on its own, so it is also the one place that can leave a geofence
+        // and a block monitor running on a phone that never agreed to this wording.
+        if (!ConsentStore(ctx).isActive) {
+            Protection.stopAll(ctx, "الحماية اتوقفت: الموافقة مش سارية على فون ${Settings(ctx).childName}")
+            return
+        }
         val settings = Settings(ctx)
         if (!settings.paired || !settings.guardOn) return
         // Re-arm first: a start the platform refuses must never break the chain, and a watchdog that

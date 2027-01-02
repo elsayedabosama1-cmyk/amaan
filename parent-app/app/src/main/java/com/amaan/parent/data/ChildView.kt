@@ -19,7 +19,9 @@ data class ChildView(
     val lastPhotoPath: String?,
     val lastPhotoAt: Long,
     val events: List<AmEvent>,
-    val alertCount: Int
+    val alertCount: Int,
+    /** The child's key fingerprint as her phone last reported it, or null before the first report. */
+    val fingerprint: String? = null
 ) {
     /** True once anything has actually arrived from this child; before that the screen says so. */
     val hasData: Boolean get() = lastSeenAt > 0L || events.isNotEmpty()
@@ -71,8 +73,37 @@ object ChildViews {
             lastPhotoPath = photo?.photoPath,
             lastPhotoAt = photo?.createdAt ?: 0L,
             events = mine,
-            alertCount = mine.count { it.type == "alert" }
+            alertCount = mine.count { it.type == "alert" },
+            fingerprint = mine.firstOrNull { it.type == "status" && !it.payload.text("fp").isNullOrBlank() }
+                ?.payload?.text("fp")
         )
+    }
+
+    /**
+     * How long a device may stay silent and still count as connected.
+     *
+     * The child app beacons every 30 minutes (`beaconMinutes` in the child's Settings), so one
+     * missed round must not turn a child's card red. This is the same 90-minute window the relay
+     * uses before it stops calling a device "protected", so the card and the protection section
+     * can never contradict each other.
+     */
+    const val CONNECTED_WINDOW_MS = 90 * 60 * 1000L
+
+    /**
+     * True only when the device is reachable now.
+     *
+     * The rule this replaces was `lastSeenAt > 0`, which showed "متصل" for a phone that had not
+     * been heard from in days: it answered "did this device ever report", not "is it connected".
+     * A device that has never reported is not connected either, and one that missed a beacon or two
+     * still is. The relay's own `online` flag wins when it says true, so the day the relay starts
+     * computing it the app follows it without another change here.
+     *
+     * [nowMs] is in the same unit as [ChildView.lastSeenAt]: seconds.
+     */
+    fun connected(child: ChildView, nowMs: Long): Boolean {
+        if (child.online == true) return true
+        if (child.lastSeenAt <= 0L) return false
+        return nowMs - child.lastSeenAt <= CONNECTED_WINDOW_MS / 1000L
     }
 
     /** A name for a device the relay has not named yet: the start of its id, never an invented name. */

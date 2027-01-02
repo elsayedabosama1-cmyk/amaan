@@ -30,6 +30,17 @@ object Streamer {
             var frames = 0
             try {
                 while (isActive && System.currentTimeMillis() < until) {
+                    // The same rule as a single photo, applied to every frame: no visible
+                    // notification means no picture, so a stream that cannot announce itself ends.
+                    if (Notify.captureBlockedReason(ctx) != null) {
+                        runCatching {
+                            TransportHolder.current.sendAlert(
+                                "capture_blocked",
+                                ProtectionCheck.captureBlockedText(Notify.captureBlockedReason(ctx)!!),
+                            )
+                        }
+                        break
+                    }
                     val file = CameraTools.capture(ctx, owner, front)
                     if (file != null) {
                         TransportHolder.current.sendPhoto(file, "stream")

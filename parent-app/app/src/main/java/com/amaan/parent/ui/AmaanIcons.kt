@@ -66,3 +66,4 @@ object AmaanIcons {
             pathFillType = fillType
         ).build()
 }
+

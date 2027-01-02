@@ -1,6 +1,7 @@
 package com.amaan.parent.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +52,7 @@ fun ChildDetailScreen(
     onClearZone: () -> Unit,
     onUnpair: () -> Unit,
     onOpenPhoto: (String?) -> Unit,
+    onOpenBlock: () -> Unit,
     onBack: () -> Unit
 ) {
     var confirmUnpair by remember { mutableStateOf(false) }
@@ -91,6 +94,26 @@ fun ChildDetailScreen(
             TextButton(onClick = onBack) { Text("رجوع") }
         }
 
+        Surface(
+            modifier = Modifier.fillMaxWidth().clickable { onOpenBlock() },
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFFE8F0F8)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "حجب التطبيقات",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = DesignColors.Navy,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("اختيار تطبيق ومدة", fontSize = 11.sp, color = DesignColors.MutedText)
+            }
+        }
+
         Surface(shape = RoundedCornerShape(18.dp), color = androidx.compose.ui.graphics.Color.White) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("الحالة", fontWeight = FontWeight.Bold, color = DesignColors.Navy)
@@ -106,6 +129,14 @@ fun ChildDetailScreen(
                 )
                 Text(
                     if (state.sync.ok == true) "آخر مزامنة نجحت" else "آخر مزامنة فشلت: ${state.sync.lastError ?: "—"}",
+                    fontSize = 11.sp,
+                    color = DesignColors.MutedText
+                )
+                // The other half of pairing: the child's own phone shows this fingerprint next to
+                // the parent's name, and the parent can compare the same eleven characters here.
+                Text(
+                    child.fingerprint?.let { "بصمة مفتاح الجهاز: $it — قارنها باللي ظاهرة على فونها" }
+                        ?: "بصمة مفتاح الجهاز: لسه ما وصلتش (بتوصل مع أول تحديث حالة)",
                     fontSize = 11.sp,
                     color = DesignColors.MutedText
                 )

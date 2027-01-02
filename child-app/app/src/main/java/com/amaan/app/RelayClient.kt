@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -43,21 +44,59 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         return ok
     }
 
-    /** Claims an 8 character pairing code shown in the parent app. */
-    fun claimPairing(code: String): String? {
-        if (!registerIfNeeded()) return "التطبيق مش قادر يوصل للسيرفر"
+    /** What a pairing claim produced: either a sentence to show, or a step to confirm. */
+    data class ClaimResult(val error: String? = null, val step: PairStep? = null)
+
+    /**
+     * Claims an 8 character pairing code shown in the parent app.
+     *
+     * Nothing is written down here. The answer is a *proposal*: the parent's name and the fingerprint
+     * of the parent's key, which the person holding this phone reads and confirms on the screen.
+     * Pairing happens in MainActivity after that confirmation, and the parent's key is what every
+     * later command is checked against. A relay that answers without a parent key cannot produce a
+     * pairing at all - see [Pairing.plan].
+     */
+    fun claimPairing(code: String): ClaimResult {
+        if (!registerIfNeeded()) return ClaimResult(error = "التطبيق مش قادر يوصل للسيرفر")
         val cleaned = code.uppercase().filter { it.isLetterOrDigit() }
-        if (cleaned.length != 8) return "الكود لازم يكون ٨ حروف أو أرقام"
+        if (cleaned.length != 8) return ClaimResult(error = "الكود لازم يكون ٨ حروف أو أرقام")
         val body = JSONObject().put("code", cleaned).toString()
-        val response = execute("POST", "/v1/pair/claim", body.toRequestBody(json)) ?: return "مفيش رد من السيرفر"
+        val response = execute("POST", "/v1/pair/claim", body.toRequestBody(json))
+            ?: return ClaimResult(error = "مفيش رد من السيرفر")
         val text = response.body?.string().orEmpty()
-        if (response.code != 200) return errorMessage(text, response.code)
-        val household = JSONObject(text).optString("household_id", "")
-        if (household.isBlank()) return "رد غير مفهوم من السيرفر"
-        settings.householdId = household
-        settings.paired = true
-        return null
+        if (response.code != 200) return ClaimResult(error = errorMessage(text, response.code))
+        val answer = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ClaimResult(error = "رد غير مفهوم من السيرفر")
+        val step = Pairing.plan(
+            householdId = answer.optString("household_id"),
+            parentName = parentName(answer),
+            parentJwk = parentKey(answer),
+        )
+        return ClaimResult(step = step)
     }
+
+    /** The parent's own name for itself, whichever of the documented shapes the relay answers with. */
+    private fun parentName(answer: JSONObject): String? {
+        answer.optString("parent_name").takeIf { it.isNotBlank() }?.let { return it }
+        return answer.optJSONObject("parent")?.optString("name")?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * The parent's public key. Accepted as a JWK object (the shape this app registers with) or as its
+     * text, under `parent_pubkey` or inside `parent`: the relay source is not in this repository, so
+     * every shape the answer could take is read, and anything else is refused rather than guessed.
+     */
+    private fun parentKey(answer: JSONObject): String? {
+        answer.optJSONObject("parent_pubkey")?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+        answer.optString("parent_pubkey").takeIf { it.isNotBlank() }?.let { return it }
+        val parent = answer.optJSONObject("parent") ?: return null
+        parent.optJSONObject("pubkey")?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+        parent.optString("pubkey").takeIf { it.isNotBlank() }?.let { return it }
+        return parent.optString("jwk").takeIf { it.isNotBlank() }
+    }
+
+    /** This phone's own key fingerprint, sent with every status so the parent can compare it. */
+    fun fingerprint(): String = runCatching { CommandAuth.fingerprint(DeviceKey.publicJwk(ctx)) }.getOrDefault("")
 
     fun nextCommand(): JSONObject? {
         val response = execute("GET", "/v1/command/next", null) ?: run {
@@ -75,9 +114,36 @@ class RelayClient(private val ctx: Context, private val settings: Settings) {
         return runCatching { JSONObject(text).optJSONObject("command") }.getOrNull()
     }
 
-    fun ack(id: String, executed: Boolean) {
-        val body = JSONObject().put("id", id).put("status", if (executed) "executed" else "failed").toString()
-        execute("POST", "/v1/command/ack", body.toRequestBody(json))?.close()
+    fun ack(id: String, executed: Boolean, state: String? = null, reason: String? = null) {
+        val body = JSONObject().put("id", id).put("status", if (executed) "executed" else "failed")
+        // A block/unblock command carries the state the phone reached, so the parent only ever sees
+        // "active" after this phone said so. Other commands leave both out, exactly as before.
+        if (state != null) body.put("state", state)
+        if (!reason.isNullOrBlank()) body.put("reason", reason.take(120))
+        execute("POST", "/v1/command/ack", body.toString().toRequestBody(json))?.close()
+    }
+
+    /** Where one of this phone's block commands stands right now. */
+    fun reportState(id: String, state: String, reason: String? = null): Boolean {
+        val body = JSONObject().put("id", id).put("state", state)
+        if (!reason.isNullOrBlank()) body.put("reason", reason.take(120))
+        val response = execute("POST", "/v1/command/state", body.toString().toRequestBody(json)) ?: return false
+        val ok = response.code == 200
+        if (!ok) settings.lastError = "تقرير حالة الحجب: HTTP ${response.code}: " + response.peekBody(400).string()
+        response.close()
+        return ok
+    }
+
+    /** Replaces this phone's app list on the relay, so the parent picks from what is installed. */
+    fun postApps(apps: List<Pair<String, String>>): Boolean {
+        val array = JSONArray()
+        apps.forEach { (pkg, label) -> array.put(JSONObject().put("package", pkg).put("label", label)) }
+        val body = JSONObject().put("apps", array).toString()
+        val response = execute("POST", "/v1/apps", body.toRequestBody(json)) ?: return false
+        val ok = response.code == 200
+        if (!ok) settings.lastError = "رفع قائمة التطبيقات: HTTP ${response.code}: " + response.peekBody(400).string()
+        response.close()
+        return ok
     }
 
     fun postEvent(event: JSONObject): Boolean {

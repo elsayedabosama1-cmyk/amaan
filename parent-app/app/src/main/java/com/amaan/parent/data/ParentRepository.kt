@@ -40,9 +40,11 @@ class ParentRepository private constructor(private val app: Context) {
     private var pollJob: Job? = null
     private var socket: AmaanSocket? = null
     private var initialLoadDone = false
+    private var commandsLoaded = false
     private var lastHouseholdTry = 0L
     private var lastChildrenTry = 0L
     private var lastStorageTry = 0L
+    private var lastCommandsTry = 0L
 
     init {
         val cached = loadCachedEvents()
@@ -58,6 +60,7 @@ class ParentRepository private constructor(private val app: Context) {
                 zoneRadiusM = store.zoneRadiusM,
                 styleUrl = store.styleUrl,
                 serviceEnabled = store.serviceEnabled,
+                knownNames = namesFrom(store.knownNames),
                 events = cached
             ),
             cached
@@ -384,6 +387,13 @@ class ParentRepository private constructor(private val app: Context) {
                 lastStorageTry = now
                 refreshStorage()
             }
+            // A command changes state only when the phone answers, so a minute is enough — but it
+            // has to be read in the background. Without this a block that failed or ran out is only
+            // discovered if the parent happens to open the blocking screen.
+            if (now - lastCommandsTry > 60_000L) {
+                lastCommandsTry = now
+                refreshBlockCommands()
+            }
 
             val array = res.json?.optJSONArray("events") ?: return@withLock
             val known = _state.value.events.map { it.id }.toSet()
@@ -502,7 +512,7 @@ class ParentRepository private constructor(private val app: Context) {
             when (event.type) {
                 "alert" -> Notifier.alert(
                     app,
-                    "تنبيه من موبايل الابنة",
+                    AlertLogic.title(event.payload.text("kind")),
                     alertBody(event),
                     event.id.hashCode()
                 )
@@ -517,19 +527,13 @@ class ParentRepository private constructor(private val app: Context) {
         }
     }
 
-    private fun alertBody(event: AmEvent): String {
-        event.payload.text("message")?.let { return it }
-        return when (event.payload.text("kind")) {
-            "zone_exit" -> "خرجت من النطاق المحدد"
-            "zone_enter" -> "دخلت النطاق المحدد"
-            "photo_blocked" -> "طلب الصورة اترفض: الكاميرا مقفولة من فونها"
-            "photo_declined" -> "رفضت طلب الصورة"
-            "sharing_off" -> "أوقفت المشاركة من فونها"
-            "sharing_on" -> "رجّعت المشاركة"
-            "permission_missing" -> "إذن ناقص على موبايل الابنة"
-            else -> "تنبيه جديد من موبايل الابنة"
-        }
-    }
+    /**
+     * The words for one alert. The phone's own sentence wins when it sent one; the kind is the
+     * fallback, and [AlertLogic] knows every kind the child can send — including the ones this
+     * screen used to collapse into a single generic line.
+     */
+    private fun alertBody(event: AmEvent): String =
+        AlertLogic.body(event.payload.text("kind"), event.payload.text("message"))
 
     /* ------------------------------------- children, storage, one-device delete */
 
@@ -559,6 +563,7 @@ class ParentRepository private constructor(private val app: Context) {
                 if (store.childDeviceId != selected.id) store.childDeviceId = selected.id
                 if (selected.name != null) store.childName = selected.name
             }
+            rememberNames(devices.map { it.id to (it.name ?: it.id.take(6)) })
             _state.value = _state.value.copy(
                 children = devices,
                 selectedChildId = selected?.id,
@@ -640,6 +645,273 @@ class ParentRepository private constructor(private val app: Context) {
                 fail("رفع الصورة فشل: ${e.message}")
             }
         }
+
+    /**
+     * GET /v1/apps for the selected child: the apps that child's phone reported. Nothing is invented
+     * when the list is empty — the screen says the phone has not uploaded one yet.
+     */
+    suspend fun refreshApps(): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+        try {
+            val res = api.apps(child)
+            if (!res.ok) return@withContext fail("قراءة تطبيقات الموبايل فشلت: ${res.message()}")
+            _state.value = _state.value.copy(
+                apps = BlockLogic.parseApps(res.json),
+                appsAt = res.json?.optLong("updated_at", 0L) ?: 0L
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة تطبيقات الموبايل فشلت: ${e.message}")
+        }
+    }
+
+    /** GET /v1/commands for the selected child, so the screen knows what is blocked right now. */
+    suspend fun refreshBlockCommands(): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+        try {
+            val res = api.commands(child)
+            if (!res.ok) return@withContext fail("قراءة أوامر الحجب فشلت: ${res.message()}")
+            val commands = BlockLogic.parseCommands(res.json)
+            _state.value = _state.value.copy(blockCommands = commands)
+            announceCommandChanges(commands, child)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة أوامر الحجب فشلت: ${e.message}")
+        }
+    }
+
+    /**
+     * Tells the parent what happened to a command since the last poll: the phone received it, it is
+     * in force, it failed, or its time ran out. The first look after a start only records where
+     * everything stands — opening the app must not replay the family's whole history as alarms.
+     *
+     * A derived `expired` (the relay answers it on read without writing the row) still shows up here
+     * because the comparison is against the state the app last saw, not against a server timestamp.
+     */
+    private fun announceCommandChanges(commands: List<BlockCommand>, childId: String) {
+        val previous = BlockLogic.parseStates(store.commandStates)
+        val first = !commandsLoaded
+        commandsLoaded = true
+        store.commandStates = BlockLogic.statesJson(BlockLogic.snapshot(commands))
+        if (first || previous.isEmpty()) return
+        val childName = nameOf(childId)
+        for (cmd in BlockLogic.transitions(previous, commands)) {
+            val notice = BlockLogic.notice(cmd, childName) ?: continue
+            Notifier.alert(app, notice.title, notice.text, notice.tag)
+        }
+    }
+
+    /**
+     * Blocks one app for a duration. A null [minutes] means "until the parent lifts it", which is the
+     * only case the phone cannot end by itself, so the screen always offers the unblock for it.
+     */
+    suspend fun blockApp(packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        try {
+            val until = BlockLogic.untilFor(minutes, System.currentTimeMillis())
+            val res = api.blockCommand(BlockLogic.blockBody(child, packageName, until))
+            if (!res.ok) return@withContext fail(blockError(res))
+            refreshBlockCommands()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إرسال أمر الحجب فشل: ${e.message}")
+        }
+    }
+
+    /** Lifts a block now. The relay cancels a pending block for the same app before it is delivered. */
+    suspend fun unblockApp(packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = _state.value.selectedChildId ?: store.childDeviceId
+        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+        try {
+            val res = api.blockCommand(BlockLogic.unblockBody(child, packageName))
+            if (!res.ok) return@withContext fail(blockError(res))
+            refreshBlockCommands()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إلغاء الحجب فشل: ${e.message}")
+        }
+    }
+
+    /** The relay's refusal, said in a way the parent can act on. */
+    private fun blockError(res: AmaanApi.Res): String {
+        val reason = res.json?.optString("error").orEmpty()
+        val detail = BlockLogic.reasonLabel(reason)
+        return if (detail == reason) "أمر الحجب اترفض: ${res.message()}" else "أمر الحجب اترفض: $detail"
+    }
+
+    /**
+     * GET /v1/protection: the protection state of every child, and the changes the relay recorded.
+     *
+     * The relay decides the state; this only stores the answer and turns each *new* change into one
+     * notification. A poll that changes nothing notifies nothing, which is what keeps a 12-second
+     * refresh from becoming a 12-second alarm.
+     */
+    suspend fun refreshProtection(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!store.registered || store.baseUrl.isBlank()) {
+            return@withContext fail("سجل الجهاز الأول")
+        }
+        try {
+            val res = api.protection()
+            if (!res.ok) return@withContext fail("قراءة حالة الحماية فشلت: ${res.message()}")
+            val now = System.currentTimeMillis()
+            val protection = ProtectionLogic.parse(res.json, now)
+            _state.value = _state.value.copy(protection = protection)
+            rememberNames(protection.children.map { it.deviceId to it.name })
+            announceRelinkClaims(protection)
+
+            val fresh = ProtectionLogic.newAlerts(protection.alerts, store.protectionNotifiedAt)
+            for (alert in fresh) {
+                val title = ProtectionLogic.alertTitle(alert) ?: continue
+                val text = ProtectionLogic.alertText(alert, nameOf(alert.deviceId)) ?: continue
+                Notifier.alert(app, title, text, alert.id.hashCode())
+            }
+            if (fresh.isNotEmpty()) {
+                store.protectionNotifiedAt = fresh.maxOf { it.ts }
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة حالة الحماية فشلت: ${e.message}")
+        }
+    }
+
+    /**
+     * A device that claimed a relink code with a different key is parked until the parent decides.
+     * That claim is the one relink moment worth a notification: the parent asked for the relink, but
+     * nothing moves again until they answer, and the code alone does not tell them it happened.
+     */
+    private fun announceRelinkClaims(protection: Protection) {
+        for (child in protection.children) {
+            val relink = child.relink ?: continue
+            if (!relink.awaitingDecision) continue
+            if (store.relinkNotifiedId == relink.id) continue
+            store.relinkNotifiedId = relink.id
+            Notifier.alert(
+                app,
+                "جهاز بيطلب ياخد مكان ${child.name}",
+                "${relink.newDeviceName ?: "جهاز جديد"} حاول يتربط مكان ${child.name}. افتح شاشة الحماية وقرارك.",
+                relink.id.hashCode()
+            )
+        }
+    }
+
+    /**
+     * Keeps every device name the app has seen. A device that leaves the household — replaced by a
+     * relink, revoked, or deleted — stops appearing in `/v1/children`, but its rows stay in the log;
+     * without this they would show a shortened id instead of the child's name.
+     */
+    private fun rememberNames(pairs: List<Pair<String, String>>) {
+        if (pairs.isEmpty()) return
+        val known = namesFrom(store.knownNames)
+        var changed = false
+        for ((id, name) in pairs) {
+            if (id.isBlank() || name.isBlank()) continue
+            if (known[id] == name) continue
+            known[id] = name
+            changed = true
+        }
+        if (!changed) return
+        // Twenty devices is more than one family replaces, and it keeps the stored map small.
+        val capped = known.entries.toList().takeLast(20).associate { it.key to it.value }
+        store.knownNames = namesJson(capped)
+        _state.value = _state.value.copy(knownNames = capped)
+    }
+
+    private fun namesFrom(json: String?): LinkedHashMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        if (json.isNullOrBlank()) return out
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return out
+        for (key in obj.keys()) {
+            val name = obj.optString(key)
+            if (name.isNotBlank()) out[key] = name
+        }
+        return out
+    }
+
+    private fun namesJson(names: Map<String, String>): String {
+        val obj = JSONObject()
+        for ((id, name) in names) obj.put(id, name)
+        return obj.toString()
+    }
+
+    /* --------------------------------------------------------------------- relink */
+
+    /**
+     * Starts a relink for one child. The relay answers with the single-use code the parent reads out
+     * and when it stops working; a 409 means a request is already open and carries that request's
+     * code, which is the same thing the screen needs.
+     */
+    suspend fun requestRelink(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+        try {
+            val res = api.relinkRequest(deviceId)
+            val code = res.json?.optString("code")?.takeIf { it.isNotBlank() }
+            if (!res.ok && code == null) return@withContext fail("طلب إعادة الربط فشل: ${res.message()}")
+            _state.value = _state.value.copy(
+                relinkCode = code,
+                relinkDeviceId = deviceId,
+                relinkExpiresAt = res.json?.optLong("expires_at", 0L) ?: 0L
+            )
+            refreshProtection()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("طلب إعادة الربط فشل: ${e.message}")
+        }
+    }
+
+    /** Drops the request and its code, and the device goes back to the state it was really in. */
+    suspend fun cancelRelink(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val res = api.relinkCancel(deviceId)
+            if (!res.ok) return@withContext fail("إلغاء إعادة الربط فشل: ${res.message()}")
+            clearRelinkCode(deviceId)
+            refreshProtection()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("إلغاء إعادة الربط فشل: ${e.message}")
+        }
+    }
+
+    /** Accepts the parked device: it takes the old device's place and name. */
+    suspend fun approveRelink(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val res = api.relinkApprove(id)
+            if (!res.ok) return@withContext fail("الموافقة فشلت: ${res.message()}")
+            _state.value = _state.value.copy(relinkCode = null, relinkDeviceId = null, relinkExpiresAt = 0L)
+            refreshProtection()
+            refreshChildren()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("الموافقة فشلت: ${e.message}")
+        }
+    }
+
+    /** Refuses it: the relay deletes everything that device uploaded, and nothing takes the place. */
+    suspend fun rejectRelink(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val res = api.relinkReject(id)
+            if (!res.ok) return@withContext fail("الرفض فشل: ${res.message()}")
+            _state.value = _state.value.copy(relinkCode = null, relinkDeviceId = null, relinkExpiresAt = 0L)
+            refreshProtection()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("الرفض فشل: ${e.message}")
+        }
+    }
+
+    private fun clearRelinkCode(deviceId: String) {
+        if (_state.value.relinkDeviceId != deviceId) return
+        _state.value = _state.value.copy(relinkCode = null, relinkDeviceId = null, relinkExpiresAt = 0L)
+    }
+
+    /** A child's name from the household list, so a notification never says "جهاز". */
+    private fun nameOf(deviceId: String): String =
+        _state.value.children.firstOrNull { it.id == deviceId }?.name
+            ?: ChildViews.shortName(deviceId)
 
     /** GET /v1/storage: how much this household is using on the relay. */
     suspend fun refreshStorage(): Result<Unit> = withContext(Dispatchers.IO) {

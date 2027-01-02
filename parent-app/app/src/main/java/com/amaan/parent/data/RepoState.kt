@@ -27,6 +27,19 @@ data class RepoState(
     val avatars: Map<String, String> = emptyMap(),
     /** Which child every card, command and photo on the screen belongs to. */
     val selectedChildId: String? = null,
+    /** The protection state of every child, as the relay last reported it. Empty until it arrives. */
+    val protection: Protection = Protection.EMPTY,
+    /** The apps the selected child reported, and when it last reported them. */
+    val apps: List<AppEntry> = emptyList(),
+    val appsAt: Long = 0L,
+    /** Block and unblock commands for the selected child, newest first. */
+    val blockCommands: List<BlockCommand> = emptyList(),
+    /** Names of devices that have left the household, so their old log rows keep a name. */
+    val knownNames: Map<String, String> = emptyMap(),
+    /** The code the parent reads out to link a device again, and the child it belongs to. */
+    val relinkCode: String? = null,
+    val relinkDeviceId: String? = null,
+    val relinkExpiresAt: Long = 0L,
     val storage: RepoLogic.Storage? = null,
     val location: GeoPoint? = null,
     val locationAt: Long = 0L,

@@ -16,6 +16,8 @@ interface RemoteTransport {
     suspend fun sendAlert(kind: String, message: String)
     /** True only when the relay accepted the photo; false means the caller must keep it. */
     suspend fun sendPhoto(file: File, kind: String): Boolean
+    /** The apps this phone can be blocked from, as package to label. */
+    suspend fun sendApps(apps: List<Pair<String, String>>)
 }
 
 /** Does nothing: used only when the device is not paired yet. */
@@ -24,6 +26,7 @@ object NoopTransport : RemoteTransport {
     override suspend fun sendLocation(location: Location) = Unit
     override suspend fun sendAlert(kind: String, message: String) = Unit
     override suspend fun sendPhoto(file: File, kind: String) = false
+    override suspend fun sendApps(apps: List<Pair<String, String>>) = Unit
 }
 
 /** Single injection point, so no class reaches for a global transport of its own. */

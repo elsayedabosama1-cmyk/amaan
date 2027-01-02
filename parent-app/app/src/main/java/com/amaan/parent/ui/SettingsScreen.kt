@@ -37,13 +37,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalUriHandler
 import com.amaan.parent.crypto.DeviceKeys
 import com.amaan.parent.data.RepoState
 import com.amaan.parent.data.Store
-
-/** Where the server field points on a fresh install: the live relay. */
-private const val DEFAULT_SERVER_URL = "https://amaan-backend.elsayedabosama1.workers.dev"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,14 +54,17 @@ fun SettingsScreen(
     onUnpair: () -> Unit,
     onReset: () -> Unit,
     onDeleteAccount: () -> Unit,
-    onAddChild: () -> Unit
+    onAddChild: () -> Unit,
+    onOpenProtection: () -> Unit,
+    lockEnabled: Boolean,
+    onLockToggle: (Boolean) -> Unit,
+    onOpenHelp: () -> Unit
 ) {
-    var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl.ifBlank { DEFAULT_SERVER_URL }) }
+    var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var name by remember(state.deviceName) { mutableStateOf(state.deviceName) }
     var style by remember(state.styleUrl) { mutableStateOf(state.styleUrl) }
     var confirmReset by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val uriHandler = LocalUriHandler.current
 
     Scaffold(
         topBar = {
@@ -90,6 +89,38 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // The protection screen is reachable from the home section, but the specification asks
+            // for it here too: a parent who is already in the settings should not have to go back
+            // and hunt for the shield.
+            SectionCard(title = "الحماية") {
+                Text(
+                    "حالة كل جهاز، آخر اتصال، آخر موقع، وتنبيهات الحماية — وإعادة ربط جهاز.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(onClick = onOpenProtection, modifier = Modifier.fillMaxWidth()) {
+                    Text("حالة الحماية")
+                }
+            }
+
+            // The parent app shows a child's location, opens her camera and reads her alerts. An
+            // unlocked phone lying on a table is the whole session, so the app asks for the phone's
+            // own lock before it shows anything.
+            SectionCard(title = "قفل التطبيق") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("اقفل أمان بقفل الموبايل", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "لما تفتح التطبيق بعد فترة، هيطلب قفل الشاشة أو البصمة الأول. " +
+                                "لو الموبايل نفسه مفيهوش قفل، مفيش حاجة تتأكد بيها.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = lockEnabled, onCheckedChange = onLockToggle)
+                }
+            }
+
             SectionCard(title = "الخادم") {
                 OutlinedTextField(
                     value = url,
@@ -104,11 +135,6 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                TextButton(onClick = {
-                    uriHandler.openUri("https://elsayed-app-support.github.io/policies/amaan.html")
-                }) {
-                    Text("سياسة الخصوصية المنشورة")
-                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { onSaveUrl(url) },
@@ -260,6 +286,17 @@ fun SettingsScreen(
                 ) { Text("حذف بيانات الأسرة من الخادم والجهاز") }
             }
 
+            SectionCard(title = "المساعدة والدعم") {
+                Text(
+                    "اتصل بنا، مركز خدمة العملاء، حماية الطفل، الشروط والأحكام، سياسة الخصوصية، والبحث عن تحديثات.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(onClick = onOpenHelp, modifier = Modifier.fillMaxWidth()) {
+                    Text("المساعدة والدعم")
+                }
+            }
+
             Text(
                 "أمان — تطبيق الأب. مفيش أي سر أو توكن في التطبيق، وكل طلب موقّع بمفتاح Keystore. الصور بتتخزن على الخادم لحد ما تجيبها (٧ أيام بالكتير) وبعدها بتتمسح.",
                 style = MaterialTheme.typography.bodySmall,
@@ -310,3 +347,4 @@ fun SettingsScreen(
         )
     }
 }
+

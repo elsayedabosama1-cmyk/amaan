@@ -52,7 +52,6 @@ object DeviceKeys {
         KeyStore.getInstance(KEYSTORE).apply { load(null) }.containsAlias(ALIAS)
     }.getOrDefault(false)
 
-    fun fingerprint(): String = runCatching {
-        Base64Url.encode(Jwk.coordinate(ensureKey().w.affineX)).take(11)
-    }.getOrDefault("—")
+    /** Eleven characters, built the same way the child builds hers, so two screens can be compared. */
+    fun fingerprint(): String = runCatching { CommandAuth.fingerprint(publicJwk()) }.getOrDefault("—")
 }

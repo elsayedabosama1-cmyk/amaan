@@ -139,10 +139,25 @@ private fun ConsentScreen(refused: Boolean, onAccept: () -> Unit, onRefuse: () -
             }
         }
         Card {
+            Text("السياسة الكاملة", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "قبل ما توافق، تقدر تقرا النص الكامل للسياسة وصفحة حماية الطفل. الموافقة دي على النص اللي فوق، والصفحات دي بتشرحه بالتفصيل.",
+                color = Color.White, fontSize = 12.sp
+            )
+            val linkCtx = androidx.compose.ui.platform.LocalContext.current
+            TextButton(onClick = { openUrl(linkCtx, SupportLinks.PRIVACY) }) {
+                Text("سياسة الخصوصية", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(linkCtx, SupportLinks.CHILD_SAFETY) }) {
+                Text("حماية الطفل", color = Teal, fontSize = 13.sp)
+            }
+        }
+        Card {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = checked, onCheckedChange = { checked = it })
                 Text(
-                    "قريت البنود التلاتة اللي فوق وفهمتها، وموافقة إن التطبيق يشتغل بالشكل ده.",
+                    "قريت البنود اللي فوق كلها وفهمتها، وموافقة إن التطبيق يشتغل بالشكل ده.",
                     color = Color.White, fontSize = 13.sp
                 )
             }
@@ -177,6 +192,10 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
     var busy by remember { mutableStateOf(false) }
     var photoAllowed by remember { mutableStateOf(s.photoRequestsAllowed) }
     var streamAllowed by remember { mutableStateOf(s.streamAllowed) }
+    var appListSharing by remember { mutableStateOf(s.appListSharing) }
+    // A pairing claim produces a proposal to confirm, never a pairing: the person holding this phone
+    // has to read who is on the other side before the app starts obeying them.
+    var pairStep by remember { mutableStateOf<PairStep?>(null) }
     var tick by remember { mutableIntStateOf(0) }
 
     val fgPerms = remember {
@@ -198,11 +217,12 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             if (Build.VERSION.SDK_INT >= 26) act.startForegroundService(svc) else act.startService(svc)
             GuardWatchdog.schedule(act)
         } else {
-            // The parent must hear about this. Protection stopping silently is exactly the case a
-            // monitoring app cannot leave unexplained.
-            StopReporter.report(act, "الحماية اتوقفت من فون ${s.childName}")
-            GuardWatchdog.cancel(act)
-            act.stopService(svc)
+            // The parent must hear about this, and so must every part of protection: the geofence
+            // registration, the block monitor and the watchdog alarm are not this service, and a
+            // stop that only stopped the service left them running. Protection.stopAll is the one
+            // place that turns all of it off.
+            Protection.stopAll(act, "الحماية اتوقفت من فون ${s.childName}")
+            tick++
         }
     }
 
@@ -237,15 +257,23 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             } else {
                 Text("خُد كود الربط من تطبيق والدك واكتبه هنا مع عنوان السيرفر.", color = Color.White, fontSize = 12.sp)
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = relayUrl,
-                    onValueChange = { relayUrl = it; s.relayUrl = it },
-                    label = { Text("عنوان السيرفر") },
-                    placeholder = { Text("https://amaan-relay.xxxx.workers.dev") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
+                if (s.relayUrlEditable) {
+                    // Debug builds only. A release build answers to the address compiled into it: a
+                    // field anyone holding the phone can edit is a field that turns this app into
+                    // someone else's the moment it is changed.
+                    OutlinedTextField(
+                        value = relayUrl,
+                        onValueChange = { relayUrl = it; s.relayUrl = it },
+                        label = { Text("عنوان السيرفر (نسخة تجريبية)") },
+                        placeholder = { Text("https://amaan-relay.xxxx.workers.dev") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                } else {
+                    Text("السيرفر: ${s.relayUrl}", color = Color.White, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                }
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it.uppercase().take(8) },
@@ -260,18 +288,18 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
                         busy = true
                         message = ""
                         scope.launch {
-                            val error = withContext(Dispatchers.IO) {
+                            val result = withContext(Dispatchers.IO) {
                                 RelayClient(act, s).claimPairing(code)
                             }
                             busy = false
-                            if (error == null) {
-                                paired = true
-                                code = ""
-                                message = "تم الربط. الحماية اشتغلت."
-                                // Protection must not wait for someone to flip a switch.
-                                startStop(true)
+                            if (result.error != null) {
+                                message = result.error
                             } else {
-                                message = error
+                                when (val step = result.step) {
+                                    is PairStep.Refused -> message = Pairing.text(step.reason)
+                                    is PairStep.Confirm -> pairStep = step
+                                    null -> message = "رد غير مفهوم من السيرفر"
+                                }
                             }
                         }
                     },
@@ -283,11 +311,65 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             }
         }
 
+        val proposed = pairStep
+        if (proposed is PairStep.Confirm) {
+            Card {
+                Text("قبل الربط: مين هيراقب الجهاز ده؟", color = Teal, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("الاسم: ${proposed.parentName}", color = Color.White, fontSize = 13.sp)
+                Text("بصمة المفتاح: ${proposed.fingerprint}", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "قارني البصمة دي باللي ظاهرة على تطبيق والدك. لو مش هي، متوافقيش: أي حد عنده الكود " +
+                        "بيبقى هو «الوالد» بعد الربط، ويقدر يطلب صور وموقع.",
+                    color = Color(0xFFFFD54F), fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        s.parentPubkey = proposed.parentJwk
+                        s.parentName = proposed.parentName
+                        s.parentConfirmedAt = System.currentTimeMillis()
+                        s.householdId = proposed.householdId
+                        s.paired = true
+                        paired = true
+                        pairStep = null
+                        code = ""
+                        message = "تم الربط بعد ما أكدتي مين هيراقب. الحماية اشتغلت."
+                        // Protection must not wait for someone to flip a switch.
+                        startStop(true)
+                    },
+                ) { Text("أيوه، ده والدي — اربط") }
+                TextButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        pairStep = null
+                        message = "الربط اتلغى. مفيش مفتاح اتخزن ومفيش حاجة اتشغلت."
+                    },
+                ) { Text("لأ، مش هو", color = Color.White) }
+            }
+        }
+
         Card {
             Text("الحماية", color = Teal, fontSize = 15.sp)
             Spacer(Modifier.height(6.dp))
+            // "محمي" only when every part is really live: consent, pairing, the service, the
+            // permissions, the zone if one was set, the block monitor if anything is blocked, and
+            // the watchdog. Anything missing is named instead of hidden behind a green switch.
+            val report = remember(tick, guardOn, paired) { Protection.report(act) }
+            Text(
+                report.headline,
+                color = if (report.protected) Teal else Color(0xFFFFD54F),
+                fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            // Not part of "محمي": uninstall protection is a different promise, and the phone says
+            // which of the three states it is really in instead of calling an administrator a wall.
+            Text(DeviceOwner.statusText(act), color = Color.White, fontSize = 11.sp)
+            Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (guardOn) "الحماية شغالة" else "الحماية مطفية", color = Color.White, modifier = Modifier.weight(1f))
+                Text(if (guardOn) "الحماية مطلوبة" else "الحماية مطفية", color = Color.White, modifier = Modifier.weight(1f))
                 Switch(checked = guardOn, onCheckedChange = { startStop(it) })
             }
             val missing = remember(tick) { fgPerms.filter { !granted(it) } }
@@ -389,6 +471,28 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
         }
 
         Card {
+            Text("قائمة التطبيقات (اختياري)", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("إرسال أسماء التطبيقات المثبتة لوالدي", color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                Switch(
+                    checked = appListSharing,
+                    onCheckedChange = {
+                        appListSharing = it
+                        s.appListSharing = it
+                    }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (appListSharing) "مفعّلة: أسماء التطبيقات المثبتة بتتبعت لوالدك عشان يختار منها اللي يحجبه."
+                else "مقفولة (الافتراضي): مفيش أسماء تطبيقات بتتبعت. الحجب بيشتغل من قائمة والدك برضه.",
+                color = if (appListSharing) Color(0xFFFFD54F) else Color.White,
+                fontSize = 12.sp,
+            )
+        }
+
+        Card {
             Text("النطاق الجغرافي", color = Teal, fontSize = 15.sp)
             Spacer(Modifier.height(6.dp))
             if (s.geofenceArmed && s.geofenceRadius > 0f) {
@@ -449,13 +553,59 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             )
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = {
-                StopReporter.report(act, "الموافقة اتسحبت على فون ${s.childName}. الحماية وقفت")
-                s.guardOn = false
-                GuardWatchdog.cancel(act)
-                act.stopService(Intent(act, GuardService::class.java))
+                // Consent withdrawn means everything stops, not just the service: the geofence, the
+                // blocks and the watchdog go with it, and the parent is told.
+                Protection.stopAll(act, "الموافقة اتسحبت على فون ${s.childName}. الحماية وقفت")
                 consent.clear()
+                guardOn = false
                 onConsentRevoked()
             }) { Text("سحب الموافقة وإيقاف أمان", color = Color.White) }
+        }
+
+        Card {
+            Text("المساعدة والدعم", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "الجهاز ده متابَع من ولي أمرك. لو محتاجة مساعدة أو عندك سؤال عن البيانات، استخدمي البنود دي.",
+                color = Color.White, fontSize = 12.sp
+            )
+            TextButton(onClick = { openUrl(act, SupportLinks.PRIVACY) }) {
+                Text("سياسة الخصوصية", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(act, SupportLinks.CHILD_SAFETY) }) {
+                Text("حماية الطفل", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(act, SupportLinks.TERMS) }) {
+                Text("الشروط والأحكام", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = {
+                openUrl(
+                    act,
+                    "mailto:${SupportLinks.SUPPORT_EMAIL}?subject=" +
+                        android.net.Uri.encode("أمان — سؤال عن جهازي")
+                )
+            }) { Text("اتصل بنا", color = Teal, fontSize = 13.sp) }
+
+            var checking by remember { mutableStateOf(false) }
+            var updateText by remember { mutableStateOf<String?>(null) }
+            TextButton(
+                enabled = !checking,
+                onClick = {
+                    checking = true
+                    updateText = null
+                    kotlin.concurrent.thread {
+                        val r = UpdateCheck.check(act)
+                        updateText = when (r) {
+                            is UpdateResult.Current -> "أنت على آخر إصدار (${r.version})."
+                            is UpdateResult.Newer ->
+                                "فيه إصدار أحدث: ${r.version} (${r.versionCode}). اطلبي من ولي أمرك يحدّث التطبيق."
+                            is UpdateResult.Failed -> "مش قادر أتأكد من التحديث دلوقتي (${r.reason})."
+                        }
+                        checking = false
+                    }
+                }
+            ) { Text(if (checking) "بيبحث…" else "البحث عن تحديثات", color = Teal, fontSize = 13.sp) }
+            updateText?.let { Text(it, color = Color.White, fontSize = 12.sp) }
         }
 
         CommandLogCard(act, onOpenLog)
@@ -523,5 +673,15 @@ private fun CommandLogScreen(act: ComponentActivity, onBack: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+/** بيفتح صفحة منشورة في المتصفح. أي فشل بيتساب من غير ما يوقّع التطبيق. */
+private fun openUrl(ctx: android.content.Context, url: String) {
+    runCatching {
+        ctx.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 }
