@@ -336,7 +336,15 @@ class ParentRepository private constructor(private val app: Context) {
      */
     suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            runCatching { api.revoke(store.deviceId) }
+            // Never erase the local identity unless the relay confirms the matching server-side
+            // operation. A swallowed 400/403 used to strand an active server identity while this
+            // phone silently generated a different one.
+            val revoked = api.revoke(store.deviceId)
+            if (!revoked.ok) {
+                return@withContext fail(
+                    "الخادم لم يؤكد إلغاء الجهاز (${revoked.message()}). التسجيل المحلي لم يتغير."
+                )
+            }
             stopSync()
             store.wipeRegistration()
             PhotoStore.clear(app)
