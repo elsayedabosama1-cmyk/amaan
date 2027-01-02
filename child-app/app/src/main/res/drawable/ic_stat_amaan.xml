@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The status-bar icon for this app's notifications: a shield with a keyhole, the same mark the
+  launcher icon is built from.
+
+  Status-bar icons are drawn as a mask: only the alpha matters, every coloured pixel is thrown away.
+  So this file is one flat white shape on a 24dp grid with the artwork inside the 2dp safe margin,
+  and no background — a full-bleed square would show up as a white block next to the clock.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2.4 L19.6,5.2 L19.6,11.8 C19.6,16.1 16.2,20.1 12,21.4 C7.8,20.1 4.4,16.1 4.4,11.8 L4.4,5.2 Z M12,8.2 C10.9,8.2 10,9.1 10,10.2 C10,11.3 10.9,12.2 12,12.2 C13.1,12.2 14,11.3 14,10.2 C14,9.1 13.1,8.2 12,8.2 Z M8.4,16.8 L8.4,15.4 C8.4,14 10.2,13.4 12,13.4 C13.8,13.4 15.6,14 15.6,15.4 L15.6,16.8 Z" />
+</vector>

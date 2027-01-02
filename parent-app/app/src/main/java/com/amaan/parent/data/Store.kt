@@ -85,6 +85,14 @@ class Store(context: Context) {
         get() = p.getLong(KEY_LAST_TS, 0L)
         set(value) = p.edit().putLong(KEY_LAST_TS, value).apply()
 
+    /**
+     * The event the feed stopped at, next to [lastEventTs]. Two events can share one millisecond, and
+     * a cursor that only knows the time either skips the second one or asks for it again for ever.
+     */
+    var lastEventId: String
+        get() = p.getString(KEY_LAST_EVENT_ID, "") ?: ""
+        set(value) = p.edit().putString(KEY_LAST_EVENT_ID, value).apply()
+
     var zoneLat: Double
         get() = p.getFloat(KEY_ZONE_LAT, Float.NaN).toDouble()
         set(value) = p.edit().putFloat(KEY_ZONE_LAT, value.toFloat()).apply()
@@ -150,7 +158,9 @@ class Store(context: Context) {
             startedAt = p.getLong(KEY_RESET_STARTED, 0L),
             attempts = p.getInt(KEY_RESET_ATTEMPTS, 0),
             lastError = p.getString(KEY_RESET_ERROR, null),
-            needsRepair = p.getBoolean(KEY_RESET_REPAIR, false)
+            needsRepair = p.getBoolean(KEY_RESET_REPAIR, false),
+            rotated = p.getBoolean(KEY_RESET_ROTATED, false),
+            newDeviceId = p.getString(KEY_RESET_NEW_DEVICE, "") ?: ""
         )
         set(value) = p.edit()
             .putString(KEY_RESET_PHASE, value.phase.persisted)
@@ -160,6 +170,8 @@ class Store(context: Context) {
             .putInt(KEY_RESET_ATTEMPTS, value.attempts)
             .putString(KEY_RESET_ERROR, value.lastError)
             .putBoolean(KEY_RESET_REPAIR, value.needsRepair)
+            .putBoolean(KEY_RESET_ROTATED, value.rotated)
+            .putString(KEY_RESET_NEW_DEVICE, value.newDeviceId)
             .apply()
 
     fun clearPairing() {
@@ -167,7 +179,20 @@ class Store(context: Context) {
             .putString(KEY_CHILD_ID, null)
             .putString(KEY_CHILD_NAME, null)
             .putLong(KEY_LAST_TS, 0L)
+            .putString(KEY_LAST_EVENT_ID, "")
             .putString(KEY_EVENTS, null)
+            .apply()
+    }
+
+    /**
+     * Takes on the identity the relay created when it rotated this device in place: the same
+     * household, so the children, the events and the cursor all stay exactly where they were.
+     */
+    fun adoptRotatedIdentity(deviceId: String, householdId: String) {
+        p.edit()
+            .putString(KEY_DEVICE_ID, deviceId)
+            .putString(KEY_HOUSEHOLD, householdId)
+            .putBoolean(KEY_REGISTERED, true)
             .apply()
     }
 
@@ -176,6 +201,7 @@ class Store(context: Context) {
             .putBoolean(KEY_REGISTERED, false)
             .putString(KEY_CHILD_ID, null)
             .putLong(KEY_LAST_TS, 0L)
+            .putString(KEY_LAST_EVENT_ID, "")
             .putString(KEY_EVENTS, null)
             .putString(KEY_DEVICE_ID, UUID.randomUUID().toString())
             .apply()
@@ -191,6 +217,7 @@ class Store(context: Context) {
         private const val KEY_CHILD_ID = "child_device_id"
         private const val KEY_CHILD_NAME = "child_name"
         private const val KEY_LAST_TS = "last_event_ts"
+        private const val KEY_LAST_EVENT_ID = "last_event_id"
         private const val KEY_PROTECTION_NOTIFIED = "protection_notified_at"
         private const val KEY_COMMAND_STATES = "command_states"
         private const val KEY_RELINK_NOTIFIED = "relink_notified"
@@ -213,5 +240,7 @@ class Store(context: Context) {
         private const val KEY_RESET_ATTEMPTS = "reset_attempts"
         private const val KEY_RESET_ERROR = "reset_error"
         private const val KEY_RESET_REPAIR = "reset_needs_repair"
+        private const val KEY_RESET_ROTATED = "reset_rotated"
+        private const val KEY_RESET_NEW_DEVICE = "reset_new_device"
     }
 }

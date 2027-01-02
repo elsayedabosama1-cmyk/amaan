@@ -43,4 +43,24 @@ object EventCursor {
         val newest = toRelayMillis(newestEventMs)
         return maxOf(previousMs, newest)
     }
+
+    /**
+     * The whole cursor, as the feed actually needs it: `(time, id)`.
+     *
+     * The relay sends the feed oldest first and takes the cursor back as `since` + `after`. Two events
+     * can land in the same millisecond, so the id is part of the position; and the cursor never moves
+     * backwards, because a poll that re-reads a row is wasteful and a poll that steps over one loses
+     * it for ever.
+     */
+    fun advance(cursorTs: Long, cursorId: String, nextTs: Long, nextId: String): Pair<Long, String> {
+        val previous = toRelayMillis(cursorTs)
+        val incoming = toRelayMillis(nextTs)
+        return when {
+            incoming > previous -> incoming to nextId
+            // The id only breaks a tie inside the same millisecond. A row from an earlier
+            // millisecond with a bigger id is behind the cursor, not a step forward.
+            incoming == previous && nextId > cursorId -> previous to nextId
+            else -> previous to cursorId
+        }
+    }
 }

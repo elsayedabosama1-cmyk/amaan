@@ -121,4 +121,26 @@ class ResetLogicTest {
         assertTrue(ResetLogic.isStale(prepared(), 1000L + ResetLogic.STALE_AFTER_MS + 1L))
         assertFalse(ResetLogic.isStale(ResetRecord(), 9_999_999L))
     }
+
+    @Test
+    fun aRotatedIdentityStillNeedsTheRelaysProofBeforeTheLocalStep() {
+        val record = prepared().copy(rotated = true, newDeviceId = "dev-new")
+        // The state machine is unchanged by the rotation: no local step without the relay's proof.
+        assertFalse(ResetLogic.mayWipeLocal(record.phase))
+        val confirmed = ResetLogic.advance(record, ResetEvent.RevokedProof, 2000L)
+        assertTrue(ResetLogic.mayWipeLocal(confirmed.phase))
+        assertTrue("the record keeps the identity the relay made", confirmed.rotated)
+        assertEquals("dev-new", confirmed.newDeviceId)
+        // A rotation stays in the same household, so no re-pairing is needed.
+        assertFalse(ResetLogic.needsRepair("hh-1", "hh-1"))
+    }
+
+    @Test
+    fun aRefusedRotationLeavesTheRecordWhereItWas() {
+        val record = prepared().copy(rotated = true, newDeviceId = "dev-new")
+        val refused = ResetLogic.advance(record, ResetEvent.RevokeRejected(400, "bad_pubkey"), 2000L)
+        assertEquals(ResetPhase.FAILED, refused.phase)
+        assertFalse(ResetLogic.mayWipeLocal(refused.phase))
+        assertTrue(refused.lastError!!.contains("bad_pubkey"))
+    }
 }

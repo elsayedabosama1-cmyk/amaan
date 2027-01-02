@@ -1718,5 +1718,177 @@ function jpegBytes(n, seed = 1) {
     noHousehold.status === 409 && noHousehold.body.error === "no_household", JSON.stringify(noHousehold.body));
 }
 
+// ------------------------------- 36. the event feed pages forward and loses nothing
+// The parent app used to ask for "everything since" and take the newest 200; a phone that was off
+// while a child queued more than 200 events then stepped over everything older than the newest
+// page. These tests drive the route the way the app's poll loop drives it now: page by page, with
+// the cursor the answer hands back.
+{
+  const hh6 = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الترقيم", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh6.code });
+
+  // 250 events written straight into the table: the per-device rate limit is not what this measures.
+  const base = Date.now() - 60 * 60 * 1000;
+  const insert = db.prepare(
+    "INSERT INTO events (id, household_id, device_id, type, kind, message, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  for (let i = 0; i < 250; i++) {
+    insert.run(`ev-page-${String(i).padStart(3, "0")}`, hh6.householdId, kid.id, "status", null, null, null, base + i * 1000);
+  }
+
+  // The app's loop: since/after, one page at a time, stop when has_more is false.
+  const walk = async (limit) => {
+    const seen = [];
+    let since = 0, after = "", pages = 0, more = true;
+    while (more && pages < 20) {
+      // The signed query has to be in canonical order: after, limit, since.
+      const path = after
+        ? `/v1/events?after=${encodeURIComponent(after)}&limit=${limit}&since=${since}`
+        : `/v1/events?limit=${limit}&since=${since}`;
+      const p = await call(hh6.parent, "GET", path);
+      pages++;
+      if (p.status !== 200) return { seen, pages, body: p.body, status: p.status };
+      for (const e of p.body.events) seen.push(e.id);
+      more = !!p.body.has_more;
+      since = p.body.next_since;
+      after = p.body.next_after;
+    }
+    return { seen, pages, more };
+  };
+
+  const full = await walk(100);
+  check("events paging: every one of 250 events is reachable page by page",
+    full.seen.length === 250 && new Set(full.seen).size === 250, `${full.seen.length} rows in ${full.pages} pages`);
+  check("events paging: 100/100/50 is three pages", full.pages === 3 && full.more === false, String(full.pages));
+  check("events paging: the oldest event is the first one sent, not the newest",
+    full.seen[0] === "ev-page-000" && full.seen[full.seen.length - 1] === "ev-page-249",
+    `${full.seen[0]} .. ${full.seen[full.seen.length - 1]}`);
+
+  // An older client that sends only `since` still gets a full page, oldest first.
+  const legacy = await call(hh6.parent, "GET", "/v1/events?since=0");
+  check("events paging: a client that sends only since gets the default page, oldest first",
+    legacy.status === 200 && legacy.body.events.length === 200 && legacy.body.has_more === true &&
+      legacy.body.events[0].id === "ev-page-000",
+    JSON.stringify({ n: legacy.body.events.length, more: legacy.body.has_more }));
+  check("events paging: the default page carries a cursor",
+    legacy.body.next_since === base + 199 * 1000 && legacy.body.next_after === "ev-page-199",
+    JSON.stringify({ since: legacy.body.next_since, after: legacy.body.next_after }));
+
+  // An event written in the same millisecond as the cursor is neither skipped nor sent twice.
+  const tieTs = base + 100 * 1000;
+  for (const id of ["ev-tie-a", "ev-tie-b", "ev-tie-c"]) {
+    db.prepare("DELETE FROM events WHERE id = ?").run(id);
+    insert.run(id, hh6.householdId, kid.id, "status", null, null, null, tieTs);
+  }
+  const tieWalk = await walk(50);
+  const tieIds = tieWalk.seen.filter((id) => id.startsWith("ev-tie-"));
+  check("events paging: events sharing one millisecond are all sent exactly once",
+    tieIds.length === 3 && new Set(tieIds).size === 3, JSON.stringify(tieIds));
+  check("events paging: the tie does not make the walk lose any other row",
+    tieWalk.seen.length === 253 && new Set(tieWalk.seen).size === 253, String(tieWalk.seen.length));
+
+  // An event that arrives between two pages is picked up by the next page, not stepped over.
+  const midWalkFirst = await call(hh6.parent, "GET", "/v1/events?limit=10&since=0");
+  // Its timestamp sits after the last row of page one and before the first row of page two.
+  insert.run("ev-arrived-mid", hh6.householdId, kid.id, "status", null, null, null, base + 9500);
+  const midWalkSecond = await call(
+    hh6.parent,
+    "GET",
+    `/v1/events?after=${midWalkFirst.body.next_after}&limit=10&since=${midWalkFirst.body.next_since}`,
+  );
+  check("events paging: an event that lands between two pages is on the next page",
+    midWalkSecond.status === 200 && midWalkSecond.body.events.some((e) => e.id === "ev-arrived-mid"),
+    JSON.stringify((midWalkSecond.body.events || []).map((e) => e.id)));
+
+  // The page size is bounded, and a nonsense limit is answered with the default instead of an error.
+  const capped = await call(hh6.parent, "GET", "/v1/events?limit=5000&since=0");
+  check("events paging: a page never exceeds 500 rows",
+    capped.status === 200 && capped.body.limit === 500 && capped.body.events.length === 254,
+    JSON.stringify({ n: capped.body.events.length, limit: capped.body.limit }));
+  const nonsense = await call(hh6.parent, "GET", "/v1/events?limit=abc&since=0");
+  check("events paging: a nonsense limit falls back to the default",
+    nonsense.status === 200 && nonsense.body.limit === 200, JSON.stringify(nonsense.body.limit));
+
+  // Another household cannot page into this one by guessing a cursor.
+  const other = await household();
+  const peek = await call(other.parent, "GET", `/v1/events?after=ev-page-000&limit=10&since=${base}`);
+  check("events paging: a cursor from another household reads nothing",
+    peek.status === 200 && peek.body.events.length === 0, JSON.stringify(peek.body.events.length));
+}
+
+// ------------------- 37. the app's reset sequence, end to end against the relay
+// Not a test of the route on its own: this is the exact order the parent app runs when someone taps
+// "reset" — write the new identity down, ask the relay to rotate, adopt what it answers, and carry on
+// with the same household. Every step is signed the way the app signs it.
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "بنت", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  await call(kid, "POST", "/v1/event", { type: "status", battery: 42, locked: false, ts: Date.now() });
+
+  // The phone: a new key in the free Keystore slot, and the new device id written down before the call.
+  const next = await device();
+  const newDeviceId = crypto.randomUUID();
+  const rotated = await call(hh.parent, "POST", "/v1/device/rotate", {
+    new_pubkey: next.pubkey,
+    new_device_id: newDeviceId,
+    reason: "user_reset",
+  });
+  check("app reset: the rotate request the app sends is accepted",
+    rotated.status === 200 && rotated.body.ok === true, JSON.stringify(rotated.body));
+  check("app reset: the relay answers with the device id the app wrote down",
+    rotated.body.device_id === newDeviceId, JSON.stringify(rotated.body.device_id));
+  check("app reset: the identity stays in the household the children are in",
+    rotated.body.household_id === hh.householdId, JSON.stringify(rotated.body.household_id));
+  check("app reset: the answer names the child that is still paired",
+    Array.isArray(rotated.body.children) && rotated.body.children.includes(kid.id), JSON.stringify(rotated.body.children));
+
+  // The app adopts the answer: from here it signs with the new key under the new id.
+  const adopted = { id: newDeviceId, kp: next.kp, pubkey: next.pubkey };
+
+  const oldCall = await call(hh.parent, "GET", "/v1/household");
+  check("app reset: the old identity stops working at the same moment",
+    oldCall.status === 403 && oldCall.body.error === "device_revoked", JSON.stringify(oldCall.body));
+
+  const newHome = await call(adopted, "GET", "/v1/household");
+  check("app reset: the new identity works on the next request",
+    newHome.status === 200 && newHome.body.household_id === hh.householdId, JSON.stringify(newHome.body).slice(0, 120));
+
+  // The history and the pairing survived the reset: that is the whole point of the route.
+  const events = await call(adopted, "GET", "/v1/events?since=0");
+  check("app reset: events from before the reset are still readable",
+    events.status === 200 && events.body.events.some((e) => e.device_id === kid.id),
+    JSON.stringify((events.body.events || []).length));
+  const kids = await call(adopted, "GET", "/v1/children");
+  check("app reset: the child is still paired to the new identity",
+    kids.status === 200 && kids.body.children.length === 1 && kids.body.children[0].id === kid.id,
+    JSON.stringify(kids.body.children));
+
+  // The child keeps working, and the new identity can command it.
+  const posted = await call(kid, "POST", "/v1/event", { type: "status", battery: 43, locked: false, ts: Date.now() });
+  check("app reset: the child can still post after the parent rotated", posted.status === 201, String(posted.status));
+  const cmd = await sendCommand(adopted, { device_id: kid.id, type: "photo_back" });
+  check("app reset: the new identity can command the child", cmd.status === 201, JSON.stringify(cmd.body));
+
+  // The app's recovery path when the answer never arrived: ask with the identity it was creating.
+  const probe = await call(adopted, "GET", "/v1/household");
+  check("app reset: the probe after a lost answer succeeds with the new identity",
+    probe.status === 200, String(probe.status));
+  const staleProbe = await call(hh.parent, "GET", "/v1/household");
+  check("app reset: the same probe with the old identity does not (so it cannot be faked)",
+    staleProbe.status === 403, String(staleProbe.status));
+
+  // The defect this replaces: the empty body the app used to send.
+  const other = await household();
+  const empty = await call(other.parent, "POST", "/v1/device/rotate", {});
+  check("app reset: the old empty body is still refused, which is why the contract is pinned",
+    empty.status === 400 && empty.body.error === "bad_pubkey", JSON.stringify(empty.body));
+  check("app reset: a refused rotate leaves that device alone",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(other.parent.id).revoked_at === null);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

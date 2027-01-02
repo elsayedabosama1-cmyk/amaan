@@ -1635,13 +1635,43 @@ const EVENT_PAYLOAD_KEYS = [
   "ts", "bytes", "sha256", "live", "online",
 ];
 
+/** One page of the event feed unless the caller asks for another size. */
+const EVENTS_PAGE_DEFAULT = 200;
+const EVENTS_PAGE_MAX = 500;
+
+/**
+ * GET /v1/events?since=<ms>&after=<event id>&limit=<n>
+ *
+ * Oldest first, one page at a time, with a cursor the caller moves forward itself.
+ *
+ * This used to be "the newest 200, newest first", and the parent app moved its cursor to the newest
+ * timestamp it saw. A phone that was off for a day, or a child that queued a burst, could leave more
+ * than 200 events waiting — and everything older than the newest 200 was then unreachable for ever:
+ * the cursor had already passed it. Ascending order plus `has_more` and a `(ts, id)` cursor means a
+ * client pages through the whole backlog and cannot step over a row.
+ *
+ * `after` breaks ties inside the same millisecond, so an event written in the same ms as the cursor
+ * is neither skipped nor sent for ever. An older client that sends only `since` still works: it gets
+ * the oldest page instead of the newest, and its own cursor moves forward the same way.
+ */
 async function listEvents(env, device, url) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
-  const since = Number(url.searchParams.get("since") || "0") || 0;
+  const since = Math.max(0, Number(url.searchParams.get("since") || "0") || 0);
+  const after = String(url.searchParams.get("after") || "").slice(0, 120);
+  const asked = Number(url.searchParams.get("limit") || "");
+  const limit = Number.isFinite(asked) && asked > 0
+    ? Math.min(Math.floor(asked), EVENTS_PAGE_MAX)
+    : EVENTS_PAGE_DEFAULT;
   const rows = await env.DB.prepare(
-    "SELECT id, device_id, type, kind, message, payload, ts FROM events WHERE household_id = ? AND ts >= ? ORDER BY ts DESC LIMIT 200",
-  ).bind(device.household_id, since).all();
-  const events = (rows.results || []).map((r) => {
+    "SELECT id, device_id, type, kind, message, payload, ts FROM events " +
+      "WHERE household_id = ? AND (ts > ? OR (ts = ? AND id > ?)) " +
+      "ORDER BY ts ASC, id ASC LIMIT ?",
+  ).bind(device.household_id, since, since, after, limit + 1).all();
+  const all = rows.results || [];
+  const page = all.slice(0, limit);
+  const hasMore = all.length > limit;
+  const last = page.length ? page[page.length - 1] : null;
+  const events = page.map((r) => {
     const out = {
       id: r.id,
       device_id: r.device_id,
@@ -1669,7 +1699,13 @@ async function listEvents(env, device, url) {
     }
     return out;
   });
-  return json({ events }, 200);
+  return json({
+    events,
+    has_more: hasMore,
+    next_since: last ? last.ts : since,
+    next_after: last ? last.id : after,
+    limit,
+  }, 200);
 }
 
 /**

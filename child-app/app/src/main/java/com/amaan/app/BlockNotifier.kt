@@ -37,7 +37,7 @@ object BlockNotifier {
             (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
         val open = PendingIntent.getActivity(ctx, 0, AppBlockPermissions.adminIntent(ctx), flags)
         val notif = NotificationCompat.Builder(ctx, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_amaan)
             .setContentTitle("أمان")
             .setContentText("فعّل «مسؤول الجهاز» عشان التطبيق مايتحذفش بضغطة.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)

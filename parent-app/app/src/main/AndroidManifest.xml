@@ -6,11 +6,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- The watchdog alarm keeps the sync service alive after Android stops it. USE_EXACT_ALARM is
-         granted at install (Android 13+) so the alarm stays exact, which is what exempts a
-         background foreground-service start; SCHEDULE_EXACT_ALARM is what Android 12/12L need. -->
+    <!-- The watchdog alarm keeps the sync service alive after Android stops it.
+         SCHEDULE_EXACT_ALARM is the only exact-alarm permission here: USE_EXACT_ALARM is reserved for
+         apps whose whole purpose is an alarm clock or a calendar, and Play rejects a family-safety app
+         that declares it. When the user has not granted "alarms & reminders" (the default on
+         Android 14+), ParentWatchdog arms setAndAllowWhileIdle instead — the same fifteen-minute
+         restart, just not to the exact second. -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- The map library declares device-location permissions; this app only displays the

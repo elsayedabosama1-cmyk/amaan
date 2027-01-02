@@ -52,7 +52,9 @@ class AmaanApi(private val store: Store) {
         pathWithQuery: String,
         body: ByteArray?,
         contentType: String? = null,
-        urlOverride: String? = null
+        urlOverride: String? = null,
+        deviceOverride: String? = null,
+        signerAlias: String? = null
     ): Request {
         val base = store.baseUrl
         if (base.isBlank()) throw IllegalStateException("مفيش رابط خادم محفوظ")
@@ -61,11 +63,14 @@ class AmaanApi(private val store: Store) {
         val nonce = Base64Url.encode(nonceBytes)
         val payload = body ?: ByteArray(0)
         val message = "$method\n$pathWithQuery\n${sha256Hex(payload)}\n$ts\n$nonce"
-        val signature = DeviceKeys.sign(message.toByteArray(Charsets.UTF_8))
+        val bytes = message.toByteArray(Charsets.UTF_8)
+        // A rotation is signed with the key that is being retired; everything else signs with the
+        // key this device is using now.
+        val signature = if (signerAlias == null) DeviceKeys.sign(bytes) else DeviceKeys.signWith(signerAlias, bytes)
 
         val builder = Request.Builder()
             .url(urlOverride ?: (base + pathWithQuery))
-            .header("x-amaan-device", store.deviceId)
+            .header("x-amaan-device", deviceOverride ?: store.deviceId)
             .header("x-amaan-ts", ts.toString())
             .header("x-amaan-nonce", nonce)
             .header("x-amaan-sig", signature)
@@ -102,7 +107,19 @@ class AmaanApi(private val store: Store) {
 
     fun pairStart(): Res = call("POST", "/v1/pair/code", "{}".toByteArray())
 
-    fun events(since: Long): Res = call("GET", "/v1/events?since=$since")
+    /**
+     * One page of the event feed, oldest first. The relay answers with `has_more`, `next_since` and
+     * `next_after`; the caller pages forward with those until `has_more` is false.
+     *
+     * The query is written in the canonical order the relay rebuilds for the signature (`after`,
+     * `limit`, `since`), and `after` is left out when there is nothing to break a tie with.
+     */
+    fun events(since: Long, after: String? = null, limit: Int = EVENTS_PAGE): Res {
+        val path = StringBuilder("/v1/events?")
+        if (!after.isNullOrBlank()) path.append("after=").append(java.net.URLEncoder.encode(after, "UTF-8")).append('&')
+        path.append("limit=").append(limit).append("&since=").append(since)
+        return call("GET", path.toString())
+    }
 
     /** Present once the relay exposes it; a 404 just means we fall back to the first event. */
     fun household(): Res = call("GET", "/v1/household")
@@ -157,8 +174,26 @@ class AmaanApi(private val store: Store) {
     /**
      * The parent retiring its own identity in place: the relay revokes the old key and puts the new
      * device in the same household in one step. 404 means the relay does not have the route yet.
+     *
+     * The body is the contract the relay checks (`new_pubkey`, optional `new_device_id`, `reason`):
+     * a key object, not the JWK's text, and a key that is not the one being retired. The request
+     * itself is signed with the OLD key — see [signedRequest].
      */
-    fun rotateDevice(): Res = call("POST", "/v1/device/rotate", "{}".toByteArray())
+    fun rotateDevice(newPubkeyJwk: String, newDeviceId: String? = null, reason: String = "user_reset"): Res =
+        call("POST", "/v1/device/rotate", rotateBody(newPubkeyJwk, newDeviceId, reason).toString().toByteArray(Charsets.UTF_8))
+
+    /**
+     * The same signed read the app makes every minute, but as an identity that is not in use yet:
+     * the device id and the key slot a rotation produced. Used only to answer "did the rotation that
+     * never returned actually happen?", so a phone cannot be stranded between two identities.
+     */
+    fun householdAs(deviceId: String, signerAlias: String): Res {
+        val request = signedRequest("GET", "/v1/household", null, deviceOverride = deviceId, signerAlias = signerAlias)
+        return client.newCall(request).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            Res(r.code, runCatching { JSONObject(text) }.getOrNull(), text)
+        }
+    }
 
     /** The compat route, which does accept a device revoking itself. Used only as the fallback. */
     fun revokeSelf(deviceId: String): Res {
@@ -314,6 +349,22 @@ class AmaanApi(private val store: Store) {
          * queue or replayed by someone else has to be useless by the time it arrives.
          */
         const val COMMAND_TTL_MS = 5 * 60 * 1000L
+
+        /** How many events one poll asks for. The relay caps a page at 500. */
+        const val EVENTS_PAGE = 200
+
+        /**
+         * The exact body POST /v1/device/rotate sends. Split out so a unit test can hold the shape
+         * without an Android keystore: the relay answers a body without a `new_pubkey` object with
+         * `400 bad_pubkey`, which is exactly what the app used to send.
+         */
+        fun rotateBody(newPubkeyJwk: String, newDeviceId: String?, reason: String): JSONObject {
+            val body = JSONObject()
+                .put("new_pubkey", JSONObject(newPubkeyJwk))
+                .put("reason", reason)
+            if (!newDeviceId.isNullOrBlank()) body.put("new_device_id", newDeviceId)
+            return body
+        }
 
         /**
          * The exact body POST /v1/register sends. `pubkey` is a JSON object (the JWK itself), not

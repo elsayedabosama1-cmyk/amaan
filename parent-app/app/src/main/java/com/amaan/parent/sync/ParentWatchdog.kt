@@ -13,8 +13,13 @@ import com.amaan.parent.data.Store
  * Brings the parent's sync service back if the phone's battery manager or Android itself stopped it.
  *
  * The same shape as the child app's watchdog, for the same reason: a one-shot alarm that the
- * receiver re-arms itself, exact when the phone allows it, doze-allowed either way. `USE_EXACT_ALARM`
- * in the manifest is what keeps it exact without asking the user for "alarms & reminders".
+ * receiver re-arms itself, exact when the phone allows it, doze-allowed either way.
+ *
+ * `SCHEDULE_EXACT_ALARM` is declared, and the app does not ask for it: on Android 14+ "alarms &
+ * reminders" is off by default for an app installed from outside the store, so most phones take the
+ * [setAndAllowWhileIdle] branch below. That is deliberate — the interval is what brings the sync
+ * service back, and a quarter of an hour that drifts a few minutes is still a quarter of an hour.
+ * `USE_EXACT_ALARM` is not declared: Play reserves it for alarm-clock and calendar apps.
  */
 object ParentWatchdog {
 

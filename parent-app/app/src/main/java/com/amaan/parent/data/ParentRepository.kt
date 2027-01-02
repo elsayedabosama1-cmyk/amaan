@@ -1,6 +1,7 @@
 package com.amaan.parent.data
 
 import android.content.Context
+import com.amaan.parent.crypto.DeviceKeys
 import com.amaan.parent.net.AmaanApi
 import com.amaan.parent.net.AmaanSocket
 import com.amaan.parent.notify.Notifier
@@ -393,6 +394,12 @@ class ParentRepository private constructor(private val app: Context) {
      * proves it, and only then does this phone erase anything. If any step is refused or the network
      * is gone, the local registration stays exactly as it was and the record says why. If the phone
      * dies mid-way, the next launch resumes from the step it stopped on.
+     *
+     * The identity itself is rotated in place (`POST /v1/device/rotate`): a new Keystore key and a new
+     * device id inside the same household, so the children stay paired and their history is kept. The
+     * request is signed with the OLD key, which is why [DeviceKeys] keeps both keys until the relay
+     * answers. A relay without that route falls back to revoke + re-register, which is what this app
+     * did before.
      */
     suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
         if (store.baseUrl.isBlank()) return@withContext fail("لازم تحط رابط الخادم الأول")
@@ -406,20 +413,28 @@ class ParentRepository private constructor(private val app: Context) {
                     oldHouseholdId = store.householdId,
                     startedAt = System.currentTimeMillis()
                 )
-                store.resetRecord = record
             }
+            // The id the new identity will have, written down before the relay is asked. With it the
+            // app can tell a lost answer apart from a refusal: it asks the relay whether that exact
+            // identity works, instead of being stranded between two keys.
+            if (record.newDeviceId.isBlank()) record = record.copy(newDeviceId = java.util.UUID.randomUUID().toString())
+            store.resetRecord = record
             stopSync()
 
-            // 1) The relay retires the old identity and proves it with a call signed by the old key.
+            // 1) The relay retires the old identity and proves it.
             if (ResetLogic.nextStep(record) == ResetStep.CONTACT_SERVER) {
-                val refusal = retireOldIdentity(record)
                 val now = System.currentTimeMillis()
-                record = if (refusal == null) {
-                    ResetLogic.advance(record, ResetEvent.RevokedProof, now)
-                } else if (refusal.network) {
-                    ResetLogic.advance(record, ResetEvent.NetworkFailure, now)
-                } else {
-                    ResetLogic.advance(record, ResetEvent.RevokeRejected(refusal.code, refusal.detail), now)
+                when (val retired = retireIdentity(record)) {
+                    is Retired.InPlace -> {
+                        record = ResetLogic.advance(record, ResetEvent.RevokedProof, now)
+                            .copy(rotated = true, newDeviceId = retired.deviceId)
+                        if (retired.householdId.isNotBlank()) store.householdId = retired.householdId
+                    }
+                    is Retired.Revoked -> record = ResetLogic.advance(record, ResetEvent.RevokedProof, now)
+                    is Retired.Refused ->
+                        record = ResetLogic.advance(record, ResetEvent.RevokeRejected(retired.code, retired.detail), now)
+                    is Retired.NoNetwork -> record = ResetLogic.advance(record, ResetEvent.NetworkFailure, now)
+                    is Retired.Unsupported -> record = ResetLogic.advance(record, ResetEvent.NetworkFailure, now)
                 }
                 store.resetRecord = record
                 if (ResetLogic.nextStep(record) != ResetStep.WIPE_LOCAL) {
@@ -427,34 +442,54 @@ class ParentRepository private constructor(private val app: Context) {
                 }
             }
 
-            // 2) Local wipe. Unreachable without the proof above.
+            // 2) The local identity. A rotation already gave the relay the new id, so this adopts it
+            // and keeps the household, the children and the cached history; the old key leaves the
+            // phone here and only here. Without a rotation this is the old wipe: fresh id, nothing kept.
             val wiped = ResetLogic.advance(record, ResetEvent.LocalWiped, System.currentTimeMillis())
             if (wiped.phase != ResetPhase.LOCAL_WIPED) {
                 return@withContext fail(ResetLogic.blockedMessage(record))
             }
             record = wiped
             store.resetRecord = record
-            store.wipeRegistration()
-            PhotoStore.clear(app)
-            AvatarStore.clear(app)
-            _state.value = _state.value.copy(registered = false, childDeviceId = null, events = emptyList())
+            if (record.rotated) {
+                DeviceKeys.commitRotation()
+                store.adoptRotatedIdentity(record.newDeviceId, store.householdId)
+                _state.value = _state.value.copy(
+                    registered = true,
+                    deviceId = store.deviceId,
+                    childDeviceId = store.childDeviceId
+                )
+            } else {
+                DeviceKeys.cancelRotation()
+                store.wipeRegistration()
+                PhotoStore.clear(app)
+                AvatarStore.clear(app)
+                _state.value = _state.value.copy(registered = false, childDeviceId = null, events = emptyList())
+            }
             refreshFromStore()
 
-            // 3) The new identity on the relay, with the same Keystore key.
-            val res = api.register(store.deviceName.ifBlank { "أب" })
-            if (res.code != 201 && res.code != 409) {
-                val failed = ResetLogic.advance(
-                    record,
-                    ResetEvent.RegisterFailed(res.code, res.message()),
-                    System.currentTimeMillis()
-                )
-                store.resetRecord = failed
-                return@withContext fail(failed.lastError ?: "التسجيل الجديد فشل")
+            // 3) The new identity on the relay. A rotation registered it already; the fallback still
+            // has to register the id the wipe just made.
+            if (ResetLogic.nextStep(record) == ResetStep.REGISTER) {
+                if (record.rotated) {
+                    record = ResetLogic.advance(record, ResetEvent.Registered, System.currentTimeMillis())
+                } else {
+                    val res = api.register(store.deviceName.ifBlank { "أب" })
+                    if (res.code != 201 && res.code != 409) {
+                        val failed = ResetLogic.advance(
+                            record,
+                            ResetEvent.RegisterFailed(res.code, res.message()),
+                            System.currentTimeMillis()
+                        )
+                        store.resetRecord = failed
+                        return@withContext fail(failed.lastError ?: "التسجيل الجديد فشل")
+                    }
+                    val newHousehold = res.json?.optString("household_id").orEmpty()
+                    if (newHousehold.isNotBlank()) store.householdId = newHousehold
+                    record = ResetLogic.advance(record, ResetEvent.Registered, System.currentTimeMillis())
+                }
+                record = record.copy(needsRepair = ResetLogic.needsRepair(record.oldHouseholdId, store.householdId))
             }
-            val newHousehold = res.json?.optString("household_id").orEmpty()
-            if (newHousehold.isNotBlank()) store.householdId = newHousehold
-            record = ResetLogic.advance(record, ResetEvent.Registered, System.currentTimeMillis())
-            record = record.copy(needsRepair = ResetLogic.needsRepair(record.oldHouseholdId, store.householdId))
 
             // 4) Finish: the record is cleared only once the new identity is registered.
             store.registered = true
@@ -471,44 +506,115 @@ class ParentRepository private constructor(private val app: Context) {
         }
     }
 
-    /** A refusal from the relay, or a network failure (code 0), with the words to show. */
-    private class RetireRefusal(val code: Int, val detail: String, val network: Boolean)
+    /** What the relay did with the old identity. */
+    private sealed class Retired {
+        /** The relay rotated in place: same household, new device id, new key already installed. */
+        data class InPlace(val deviceId: String, val householdId: String) : Retired()
+
+        /** No rotate route on this relay; the revoke + re-register path proved the retirement. */
+        object Revoked : Retired()
+
+        /** This relay has neither route. Nothing was retired. */
+        object Unsupported : Retired()
+
+        data class Refused(val code: Int, val detail: String) : Retired()
+
+        object NoNetwork : Retired()
+    }
 
     /**
-     * Retires the old identity on the relay. Returns null only when the relay proved it.
+     * Retires the old identity, preferring the atomic route.
      *
-     * `/v1/device/rotate` is the atomic route: one household, one key rotation, the children stay.
-     * When it is not deployed yet (404/405) the app falls back to `/v1/revoke`, which does accept a
-     * device revoking itself, and then proves the result with a signed call: only `403 device_revoked`
-     * counts as proof, because a route that silently no-ops would answer 200 as well.
+     * `/v1/device/rotate` is one household, one key rotation, the children stay. A relay without it
+     * answers 404/405, and then `/v1/revoke` is the fallback: it does accept a device revoking itself,
+     * and the result is proved with a signed call — only `403 device_revoked` counts as proof, because
+     * a route that silently no-ops would answer 200 as well.
      */
-    private fun retireOldIdentity(record: ResetRecord): RetireRefusal? {
-        val rotate = try {
-            api.rotateDevice()
+    private fun retireIdentity(record: ResetRecord): Retired {
+        val rotated = rotateInPlace(record)
+        return if (rotated is Retired.Unsupported) retireByRevoke(record) else rotated
+    }
+
+    /**
+     * The atomic path. The new key is made first and kept beside the old one; the request is signed
+     * with the old key, which is still the active one until [DeviceKeys.commitRotation].
+     */
+    private fun rotateInPlace(record: ResetRecord): Retired {
+        // A previous attempt may have reached the relay and lost the answer. The new key is still
+        // waiting, so ask with it directly instead of rotating a second time.
+        probeRotated(record)?.let { return it }
+
+        val pendingJwk = try {
+            DeviceKeys.beginRotation()
         } catch (e: Exception) {
-            return RetireRefusal(0, e.message ?: "network", true)
+            // No usable keystore on this phone: fall back to the revoke path rather than fail the reset.
+            return Retired.Unsupported
         }
-        if (rotate.ok) return null
-        if (rotate.code != 404 && rotate.code != 405) {
-            return RetireRefusal(rotate.code, rotate.message(), false)
+
+        val res = try {
+            api.rotateDevice(pendingJwk, record.newDeviceId.ifBlank { null }, "user_reset")
+        } catch (e: Exception) {
+            // The request may have arrived. Ask with the identity it would have created before
+            // deciding that the rotation did not happen.
+            probeRotated(record)?.let { return it }
+            DeviceKeys.cancelRotation()
+            return Retired.NoNetwork
         }
+        if (res.ok) {
+            val id = res.json?.optString("device_id").orEmpty().ifBlank { record.newDeviceId }
+            val household = res.json?.optString("household_id").orEmpty()
+            if (id.isBlank()) {
+                DeviceKeys.cancelRotation()
+                return Retired.Refused(res.code, "الخادم ما رجّعش هوية جديدة")
+            }
+            return Retired.InPlace(id, household)
+        }
+        if (res.code == 404 || res.code == 405) {
+            DeviceKeys.cancelRotation()
+            return Retired.Unsupported
+        }
+        // A taken id can also mean the last attempt did land. Only the probe can tell.
+        if (res.code == 409) probeRotated(record)?.let { return it }
+        DeviceKeys.cancelRotation()
+        return Retired.Refused(res.code, res.message())
+    }
+
+    /**
+     * Did the identity we were about to create already start working? Answers [Retired.InPlace] when
+     * it did, and null when there is nothing to prove (no pending key, no id written down).
+     */
+    private fun probeRotated(record: ResetRecord): Retired? {
+        val alias = DeviceKeys.pendingAlias() ?: return null
+        if (record.newDeviceId.isBlank()) return null
+        val res = try {
+            api.householdAs(record.newDeviceId, alias)
+        } catch (e: Exception) {
+            return null
+        }
+        if (!res.ok) return null
+        val household = res.json?.optString("household_id").orEmpty()
+        return Retired.InPlace(record.newDeviceId, household)
+    }
+
+    /** The fallback: revoke the old id, then prove the old key is refused. */
+    private fun retireByRevoke(record: ResetRecord): Retired {
         val revoke = try {
             api.revokeSelf(record.oldDeviceId)
         } catch (e: Exception) {
-            return RetireRefusal(0, e.message ?: "network", true)
+            return Retired.NoNetwork
         }
         if (!revoke.ok && revoke.code != 404) {
-            return RetireRefusal(revoke.code, revoke.message(), false)
+            return Retired.Refused(revoke.code, revoke.message())
         }
         val proof = try {
             api.protection()
         } catch (e: Exception) {
-            return RetireRefusal(0, e.message ?: "network", true)
+            return Retired.NoNetwork
         }
         if (proof.code != 403) {
-            return RetireRefusal(proof.code, "الخادم لسه بيقبل هوية الجهاز القديمة", false)
+            return Retired.Refused(proof.code, "الخادم لسه بيقبل هوية الجهاز القديمة")
         }
-        return null
+        return Retired.Revoked
     }
 
     /* ----------------------------------------------------------------- events */
@@ -516,19 +622,62 @@ class ParentRepository private constructor(private val app: Context) {
     suspend fun refresh() = withContext(Dispatchers.IO) {
         refreshLock.withLock {
             if (!store.registered || store.baseUrl.isBlank()) return@withLock
-            val since = EventCursor.windowStart(store.lastEventTs)
-            val res = try {
-                api.events(since)
-            } catch (e: Exception) {
-                recordSyncFailure(e.message ?: "مش قادر أوصل للخادم")
-                return@withLock
+            // The feed is read oldest first, one page at a time, and the cursor only ever moves
+            // forward. A phone that was off for a day can have several pages waiting; taking only the
+            // newest page and moving the cursor to it would step over everything older for ever.
+            var since = EventCursor.windowStart(store.lastEventTs)
+            var after = store.lastEventId
+            var cursorTs = store.lastEventTs
+            var cursorId = store.lastEventId
+            val known = _state.value.events.map { it.id }.toMutableSet()
+            val fresh = ArrayList<AmEvent>()
+            var pages = 0
+            while (pages < MAX_EVENT_PAGES) {
+                val res = try {
+                    api.events(since, after, AmaanApi.EVENTS_PAGE)
+                } catch (e: Exception) {
+                    recordSyncFailure(e.message ?: "مش قادر أوصل للخادم")
+                    return@withLock
+                }
+                if (!res.ok) {
+                    recordSyncFailure("الخادم رد ${res.code}: ${res.message()}")
+                    if (res.code == 401 || res.code == 403) authProblem(res.code, res.message())
+                    return@withLock
+                }
+                recordSyncSuccess()
+                val json = res.json ?: break
+                val array = json.optJSONArray("events") ?: break
+                val page = ArrayList<AmEvent>(array.length())
+                for (i in 0 until array.length()) {
+                    val event = parseEvent(array.getJSONObject(i)) ?: continue
+                    if (!known.add(event.id)) continue
+                    val local = event.withLocalPhoto(app)
+                    page.add(if (local.photoPath == null) fetchPhoto(local) else local)
+                }
+                if (page.isNotEmpty()) {
+                    fresh.addAll(page)
+                    val merged = RepoLogic.mergeEvents(_state.value.events, page)
+                    store.eventsCache = eventsToJson(merged)
+                    _state.value = derived(_state.value.copy(events = merged), merged)
+                }
+                // The cursor follows the rows that were actually read, so a page that comes back
+                // empty still walks the feed forward instead of asking for it again.
+                val nextSince = json.optLong("next_since", since)
+                val nextAfter = json.optString("next_after", after)
+                val moved = EventCursor.advance(cursorTs, cursorId, nextSince, nextAfter)
+                cursorTs = moved.first
+                cursorId = moved.second
+                val advanced = nextSince > since || (nextSince == since && nextAfter != after)
+                pages++
+                if (!json.optBoolean("has_more", false) || !advanced) break
+                since = nextSince
+                after = nextAfter
             }
-            if (!res.ok) {
-                recordSyncFailure("الخادم رد ${res.code}: ${res.message()}")
-                if (res.code == 401 || res.code == 403) authProblem(res.code, res.message())
-                return@withLock
+            if (cursorTs != store.lastEventTs || cursorId != store.lastEventId) {
+                store.lastEventTs = cursorTs
+                store.lastEventId = cursorId
             }
-            recordSyncSuccess()
+
             if (store.childDeviceId == null || store.childName == null) discoverChild()
             // Battery and lock state from the relay itself, not only from the last status event:
             // once a minute is enough and costs one small signed GET.
@@ -551,25 +700,7 @@ class ParentRepository private constructor(private val app: Context) {
                 if (!target.isNullOrBlank()) refreshBlockCommands(target)
             }
 
-            val array = res.json?.optJSONArray("events") ?: return@withLock
-            val known = _state.value.events.map { it.id }.toSet()
-            val fresh = ArrayList<AmEvent>(array.length())
-            for (i in 0 until array.length()) {
-                val event = parseEvent(array.getJSONObject(i)) ?: continue
-                if (event.id !in known) {
-                    val local = event.withLocalPhoto(app)
-                    fresh.add(if (local.photoPath == null) fetchPhoto(local) else local)
-                }
-            }
-
-            if (fresh.isNotEmpty()) {
-                val merged = RepoLogic.mergeEvents(_state.value.events, fresh)
-                store.lastEventTs = maxOf(store.lastEventTs, merged.maxOfOrNull { it.createdAt } ?: 0L)
-                store.eventsCache = eventsToJson(merged)
-
-                _state.value = derived(_state.value.copy(events = merged), merged)
-                if (initialLoadDone) notifyFor(fresh)
-            }
+            if (fresh.isNotEmpty() && initialLoadDone) notifyFor(fresh)
             initialLoadDone = true
         }
     }
@@ -1352,6 +1483,13 @@ class ParentRepository private constructor(private val app: Context) {
     companion object {
         /** Protection is a small signed GET; a minute is often enough and never hides a real change. */
         private const val PROTECTION_POLL_MS = 60_000L
+
+        /**
+         * How many pages one poll reads before it stops and leaves the rest to the next poll. The
+         * cursor has already moved past everything read, so a large backlog drains over a few polls
+         * instead of one request holding the phone awake for minutes.
+         */
+        private const val MAX_EVENT_PAGES = 25
 
         @Volatile
         private var instance: ParentRepository? = null

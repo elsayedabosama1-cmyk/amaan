@@ -125,7 +125,7 @@ class GuardService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notif = NotificationCompat.Builder(this, "amaan_guard")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(R.drawable.ic_stat_amaan)
             .setContentTitle("أمان شغال")
             .setContentText("$name عارفة إن الجهاز ده متابَع من والدها: الموقع والحالة بيتبعتوا لوالدك حسب الإعدادات (افتراضيًا كل ٣٠ دقيقة)، والصور وقت الطلب بس")
             .setContentIntent(open)
@@ -317,7 +317,7 @@ class GuardService : LifecycleService() {
     private fun alert(text: String, id: Int = -1) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(if (id >= 0) id else (0..100000).random(), NotificationCompat.Builder(this, "amaan_alert")
-            .setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("أمان").setContentText(text)
+            .setSmallIcon(R.drawable.ic_stat_amaan).setContentTitle("أمان").setContentText(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).build())
     }
 

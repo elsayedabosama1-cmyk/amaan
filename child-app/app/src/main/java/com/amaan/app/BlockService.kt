@@ -72,7 +72,7 @@ class BlockService : Service() {
 
     private fun startForegroundCompat() {
         val notif = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_amaan)
             .setContentTitle("أمان — حجب التطبيقات")
             .setContentText("الحجب شغّال")
             .setOngoing(true)

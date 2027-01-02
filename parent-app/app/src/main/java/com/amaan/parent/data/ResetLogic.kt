@@ -58,7 +58,14 @@ data class ResetRecord(
     val attempts: Int = 0,
     val lastError: String? = null,
     /** The relay gave the new identity a different household, so the children must be paired again. */
-    val needsRepair: Boolean = false
+    val needsRepair: Boolean = false,
+    /**
+     * The relay rotated the identity in place: the new device id and the new key already exist on
+     * the relay, in the same household. The local step is then "adopt", not "wipe and register".
+     */
+    val rotated: Boolean = false,
+    /** The device id the rotation created, written down before the relay was asked. */
+    val newDeviceId: String = ""
 ) {
     /** True while a reset is unfinished. A resume runs exactly when this is true. */
     val active: Boolean get() = phase != ResetPhase.IDLE && phase != ResetPhase.DONE
