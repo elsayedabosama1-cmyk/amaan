@@ -233,7 +233,15 @@ class BlockLogicTest {
 
     @Test
     fun aCommandWithNoLabelFallsBackToItsPackage() {
+        // The app name lives in the notice title for an active block and in the body for the
+        // received/failed states, so the fallback is asserted where the notice actually names it.
         val notice = BlockLogic.notice(cmd("c1", BlockState.ACTIVE, label = null), "سارة")!!
-        assertTrue(notice.text.contains("com.whatsapp"))
+        assertTrue(notice.title.contains("com.whatsapp") || notice.text.contains("com.whatsapp"))
+
+        val received = BlockLogic.notice(cmd("c2", BlockState.RECEIVED, label = null), "سارة")!!
+        assertTrue(received.text.contains("com.whatsapp"))
+
+        val blank = BlockLogic.notice(cmd("c3", BlockState.ACTIVE, label = "   "), "سارة")!!
+        assertTrue(blank.title.contains("com.whatsapp") || blank.text.contains("com.whatsapp"))
     }
 }

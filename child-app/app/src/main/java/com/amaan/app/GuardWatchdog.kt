@@ -61,12 +61,16 @@ object GuardWatchdog {
             true
         }.getOrDefault(false)
         Settings(ctx).watchdogArmed = armed
+        // The alarm is the path that works only when the exact-alarm permission is granted; the
+        // periodic work below is the path that keeps trying when it is not. Both are armed together.
+        GuardRevive.schedule(ctx)
     }
 
     fun cancel(ctx: Context) {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         runCatching { am.cancel(pending(ctx)) }
         Settings(ctx).watchdogArmed = false
+        GuardRevive.cancel(ctx)
     }
 }
 

@@ -21,11 +21,28 @@ import java.io.File
 /**
  * Renders the photo screen on the JVM (no emulator) and writes a PNG so the layout can be
  * inspected for real.
+ *
+ * The PNGs go to the build's temp directory, and the "real photo" is generated here, so the test
+ * needs nothing from the machine it runs on and nothing extra in the repository.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PhotoViewerScreenshotTest {
+
+    private fun tempDir(): File = File(System.getProperty("java.io.tmpdir") ?: ".", "amaan-shots").apply { mkdirs() }
+
+    /** A small real JPEG on disk, so the viewer is asked to decode an actual file. */
+    private fun samplePhoto(): String {
+        val f = File(tempDir(), "sample-photo.jpg")
+        if (!f.exists() || f.length() == 0L) {
+            val bmp = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            c.drawColor(android.graphics.Color.rgb(32, 96, 128))
+            File(f.path).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        }
+        return f.path
+    }
 
     private fun shoot(name: String, path: String?) {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
@@ -53,13 +70,13 @@ class PhotoViewerScreenshotTest {
 
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(bitmap))
-        File("/downloads/$name.png").outputStream().use {
+        File(tempDir(), "$name.png").outputStream().use {
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
         }
     }
 
     @Test
-    fun rendersRealPhoto() = shoot("parent-photo-viewer", "/downloads/sample-photo.jpg")
+    fun rendersRealPhoto() = shoot("parent-photo-viewer", samplePhoto())
 
     @Test
     fun rendersMissingPhotoMessage() = shoot("parent-photo-missing", null)

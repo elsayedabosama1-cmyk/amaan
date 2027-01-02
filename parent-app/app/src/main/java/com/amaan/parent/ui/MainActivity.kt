@@ -317,12 +317,15 @@ fun RootScreen(repo: ParentRepository) {
                         route = "protection"
                         scope.launch { repo.refreshProtection() }
                     },
+                    onOpenHelp = { route = "help" },
                     lockEnabled = repo.store.lockEnabled,
                     onLockToggle = { enabled ->
                         repo.store.lockEnabled = enabled
                         if (enabled) repo.store.lockUnlockedAt = System.currentTimeMillis()
                     }
                 )
+
+                route == "help" -> HelpScreen(onBack = { route = "settings" })
 
                 else -> HomeScreen(
                     state = state,

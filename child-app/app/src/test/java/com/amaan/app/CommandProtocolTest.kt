@@ -13,15 +13,27 @@ import java.security.spec.ECGenParameterSpec
  * The two apps must agree on the bytes, or nothing works.
  *
  * The parent app carries its own copy of the canonical string (`com.amaan.parent.crypto.CommandAuth`)
- * and the child carries this one. They are separate files in separate packages, so the only thing
- * keeping them identical is a test that builds the same command with both and compares — and then
- * signs with the parent's copy and verifies with the child's.
+ * and the child carries this one. They are separate files in separate packages, and the child module
+ * does not have the parent's classes on its classpath, so each copy is pinned to the same golden
+ * literal (captured from the parent's implementation) instead of one calling the other.
  */
 class CommandProtocolTest {
 
     private val now = 1_766_500_000_000L
     private val device = "dev-child-1"
     private val audience = "amaan-backend-staging.elsayedabosama1.workers.dev"
+
+    // Goldens captured from the PARENT implementation's CommandAuth.canonical() on 2 Jan 2027.
+    // Both apps keep their own copy of the protocol; pinning each copy to the same literal is what
+    // keeps them identical, and it works without one module seeing the other's classes.
+    private val goldenNoPayload =
+        "amaan-cmd-1\namaan-backend-staging.elsayedabosama1.workers.dev\nc-1\nblock\ndev-child-1\n1766500000000\n"
+    private val goldenBlock =
+        "amaan-cmd-1\namaan-backend-staging.elsayedabosama1.workers.dev\nc-1\nblock\ndev-child-1\n1766500000000\npackage=com.whatsapp&until=0"
+    private val goldenGeofence =
+        "amaan-cmd-1\namaan-backend-staging.elsayedabosama1.workers.dev\nc-1\nblock\ndev-child-1\n1766500000000\nlat=30.0444&lon=31.2357&radius_m=500"
+    private val goldenInstagram =
+        "amaan-cmd-1\namaan-backend-staging.elsayedabosama1.workers.dev\nc-1\nblock\ndev-child-1\n1766500000000\npackage=com.instagram&until=1766500600000"
 
     private fun jwk(pair: java.security.KeyPair): String {
         val pub = pair.public as ECPublicKey
@@ -45,37 +57,46 @@ class CommandProtocolTest {
         .generateKeyPair()
 
     @Test
-    fun bothAppsBuildTheSameStringForEveryCommandShape() {
-        val payloads = listOf<JSONObject?>(
-            null,
-            JSONObject(),
-            JSONObject().put("package", "com.whatsapp").put("until", 0L),
-            JSONObject().put("lat", 30.0444).put("lon", 31.2357).put("radius_m", 500),
-            JSONObject().put("package", "com.instagram").put("until", 1_766_500_600_000L),
+    fun theCanonicalStringStillMatchesTheParentGolden() {
+        assertEquals(goldenNoPayload, CommandAuth.canonical(audience, "c-1", "block", device, now, null))
+        assertEquals(goldenNoPayload, CommandAuth.canonical(audience, "c-1", "block", device, now, JSONObject()))
+        assertEquals(
+            goldenBlock,
+            CommandAuth.canonical(
+                audience, "c-1", "block", device, now,
+                JSONObject().put("package", "com.whatsapp").put("until", 0L)
+            )
         )
-        for (payload in payloads) {
-            val parentSide = com.amaan.parent.crypto.CommandAuth.canonical(audience, "c-1", "block", device, now, payload)
-            val childSide = CommandAuth.canonical(audience, "c-1", "block", device, now, payload)
-            assertEquals(parentSide, childSide)
-        }
+        assertEquals(
+            goldenGeofence,
+            CommandAuth.canonical(
+                audience, "c-1", "block", device, now,
+                JSONObject().put("lat", 30.0444).put("lon", 31.2357).put("radius_m", 500)
+            )
+        )
+        assertEquals(
+            goldenInstagram,
+            CommandAuth.canonical(
+                audience, "c-1", "block", device, now,
+                JSONObject().put("package", "com.instagram").put("until", 1_766_500_600_000L)
+            )
+        )
     }
 
     @Test
-    fun aCommandSignedByTheParentIsAcceptedByTheChild() {
+    fun aCommandSignedTheWayTheParentSignsItIsAcceptedByTheChild() {
         val pair = keyPair()
         val payload = JSONObject().put("package", "com.whatsapp").put("until", 1_766_500_600_000L)
         val exp = now + 5 * 60_000L
 
-        // The parent's side: sign what it would send.
-        val message = com.amaan.parent.crypto.CommandAuth.canonical(audience, "c-42", "block", device, exp, payload)
+        // The parent signs exactly these bytes (its canonical() output is the golden above).
+        val message = CommandAuth.canonical(audience, "c-42", "block", device, exp, payload)
         val signer = Signature.getInstance("SHA256withECDSA")
         signer.initSign(pair.private)
         signer.update(message.toByteArray(Charsets.UTF_8))
-        val signature = com.amaan.parent.crypto.CommandAuth.b64uEncode(
-            com.amaan.parent.crypto.CommandAuth.derToRaw(signer.sign())
-        )
+        val signature = CommandAuth.b64uEncode(CommandAuth.derToRaw(signer.sign()))
 
-        // The child's side: rebuild it from the fields the relay forwards and check it.
+        // The child rebuilds it from the fields the relay forwards and checks it.
         val incoming = CommandAuth.Incoming(
             clientId = "c-42",
             type = "block",
@@ -91,11 +112,9 @@ class CommandProtocolTest {
     }
 
     @Test
-    fun theParentAndChildAgreeOnTheAudienceOfARelayUrl() {
-        assertEquals(
-            com.amaan.parent.crypto.CommandAuth.audienceOf("https://amaan-relay.example.workers.dev/"),
-            CommandAuth.audienceOf("https://amaan-relay.example.workers.dev")
-        )
+    fun theAudienceOfARelayUrlIsTheHostWhateverThePathOrSlash() {
+        assertEquals("amaan-relay.example.workers.dev", CommandAuth.audienceOf("https://amaan-relay.example.workers.dev/"))
+        assertEquals("amaan-relay.example.workers.dev", CommandAuth.audienceOf("https://amaan-relay.example.workers.dev"))
         assertEquals("amaan-relay.example.workers.dev", CommandAuth.audienceOf("https://amaan-relay.example.workers.dev/x"))
     }
 }

@@ -57,7 +57,8 @@ fun SettingsScreen(
     onAddChild: () -> Unit,
     onOpenProtection: () -> Unit,
     lockEnabled: Boolean,
-    onLockToggle: (Boolean) -> Unit
+    onLockToggle: (Boolean) -> Unit,
+    onOpenHelp: () -> Unit
 ) {
     var url by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var name by remember(state.deviceName) { mutableStateOf(state.deviceName) }
@@ -283,6 +284,17 @@ fun SettingsScreen(
                     onClick = { confirmDelete = true },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("حذف بيانات الأسرة من الخادم والجهاز") }
+            }
+
+            SectionCard(title = "المساعدة والدعم") {
+                Text(
+                    "اتصل بنا، مركز خدمة العملاء، حماية الطفل، الشروط والأحكام، سياسة الخصوصية، والبحث عن تحديثات.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(onClick = onOpenHelp, modifier = Modifier.fillMaxWidth()) {
+                    Text("المساعدة والدعم")
+                }
             }
 
             Text(

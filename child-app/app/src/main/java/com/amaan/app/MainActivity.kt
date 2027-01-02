@@ -139,6 +139,21 @@ private fun ConsentScreen(refused: Boolean, onAccept: () -> Unit, onRefuse: () -
             }
         }
         Card {
+            Text("السياسة الكاملة", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "قبل ما توافق، تقدر تقرا النص الكامل للسياسة وصفحة حماية الطفل. الموافقة دي على النص اللي فوق، والصفحات دي بتشرحه بالتفصيل.",
+                color = Color.White, fontSize = 12.sp
+            )
+            val linkCtx = androidx.compose.ui.platform.LocalContext.current
+            TextButton(onClick = { openUrl(linkCtx, SupportLinks.PRIVACY) }) {
+                Text("سياسة الخصوصية", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(linkCtx, SupportLinks.CHILD_SAFETY) }) {
+                Text("حماية الطفل", color = Teal, fontSize = 13.sp)
+            }
+        }
+        Card {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = checked, onCheckedChange = { checked = it })
                 Text(
@@ -547,6 +562,52 @@ private fun ChildScreen(act: ComponentActivity, onOpenLog: () -> Unit, onConsent
             }) { Text("سحب الموافقة وإيقاف أمان", color = Color.White) }
         }
 
+        Card {
+            Text("المساعدة والدعم", color = Teal, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "الجهاز ده متابَع من ولي أمرك. لو محتاجة مساعدة أو عندك سؤال عن البيانات، استخدمي البنود دي.",
+                color = Color.White, fontSize = 12.sp
+            )
+            TextButton(onClick = { openUrl(act, SupportLinks.PRIVACY) }) {
+                Text("سياسة الخصوصية", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(act, SupportLinks.CHILD_SAFETY) }) {
+                Text("حماية الطفل", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = { openUrl(act, SupportLinks.TERMS) }) {
+                Text("الشروط والأحكام", color = Teal, fontSize = 13.sp)
+            }
+            TextButton(onClick = {
+                openUrl(
+                    act,
+                    "mailto:${SupportLinks.SUPPORT_EMAIL}?subject=" +
+                        android.net.Uri.encode("أمان — سؤال عن جهازي")
+                )
+            }) { Text("اتصل بنا", color = Teal, fontSize = 13.sp) }
+
+            var checking by remember { mutableStateOf(false) }
+            var updateText by remember { mutableStateOf<String?>(null) }
+            TextButton(
+                enabled = !checking,
+                onClick = {
+                    checking = true
+                    updateText = null
+                    kotlin.concurrent.thread {
+                        val r = UpdateCheck.check(act)
+                        updateText = when (r) {
+                            is UpdateResult.Current -> "أنت على آخر إصدار (${r.version})."
+                            is UpdateResult.Newer ->
+                                "فيه إصدار أحدث: ${r.version} (${r.versionCode}). اطلبي من ولي أمرك يحدّث التطبيق."
+                            is UpdateResult.Failed -> "مش قادر أتأكد من التحديث دلوقتي (${r.reason})."
+                        }
+                        checking = false
+                    }
+                }
+            ) { Text(if (checking) "بيبحث…" else "البحث عن تحديثات", color = Teal, fontSize = 13.sp) }
+            updateText?.let { Text(it, color = Color.White, fontSize = 12.sp) }
+        }
+
         CommandLogCard(act, onOpenLog)
     }
 }
@@ -612,5 +673,15 @@ private fun CommandLogScreen(act: ComponentActivity, onBack: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+/** بيفتح صفحة منشورة في المتصفح. أي فشل بيتساب من غير ما يوقّع التطبيق. */
+private fun openUrl(ctx: android.content.Context, url: String) {
+    runCatching {
+        ctx.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 }

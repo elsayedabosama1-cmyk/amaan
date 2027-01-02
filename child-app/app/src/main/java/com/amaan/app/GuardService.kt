@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -103,10 +104,31 @@ class GuardService : LifecycleService() {
 
         val settings = Settings(this)
         val name = settings.childName
+
+        // No visible notification, no tracking. The permanent notice is the only thing on screen that
+        // says this phone is monitored, so a refused notification permission, or the app's
+        // notifications switched off, ends protection instead of running it invisibly. The parent is
+        // told the phone is not protected instead of seeing a device that looks online.
+        if (!Notify.allowed(this)) {
+            pauseNotice("الحماية اتوقفت مؤقتًا: إشعارات أمان مقفولة على فون $name — من غير إشعار ظاهر مفيش تتبع")
+            Protection.stopAll(this, "إشعارات أمان مقفولة على فون $name — مفيش تتبع")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // Tapping the permanent notice opens the app: the person on this phone can always see what is
+        // running and turn it off, and a notice that opens nothing hides that.
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val notif = NotificationCompat.Builder(this, "amaan_guard")
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .setContentTitle("أمان شغال")
             .setContentText("$name عارفة إن الجهاز ده متابَع من والدها: الموقع والحالة بيتبعتوا لوالدك حسب الإعدادات (افتراضيًا كل ٣٠ دقيقة)، والصور وقت الطلب بس")
+            .setContentIntent(open)
             .setOngoing(true)
             .build()
 
@@ -350,6 +372,14 @@ class GuardService : LifecycleService() {
      * that were always fire-and-forget, and a block/unblock state for the two new ones.
      */
     suspend fun execute(command: Command, commandId: String = ""): CommandOutcome {
+        // The acceptance is re-read at the moment the command runs, not only when the service started:
+        // a withdrawn acceptance has to stop the very next command, including one that arrived while
+        // the service was already winding down.
+        if (!ConsentStore(this).isActive) {
+            val why = "الموافقة على الإفصاح مش سارية على فون ${Settings(this).childName} — الأمر مردش عليه"
+            runCatching { TransportHolder.current.sendAlert("consent_required", why) }
+            throw IgnoredCommand(why)
+        }
         val settings = Settings(this)
         when (command) {
             is Command.Status -> TransportHolder.current.sendStatus(DeviceStatus.read(this))
