@@ -848,6 +848,10 @@ async function deleteDevice(request, env, device, bodyBytes) {
     env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM protection_events WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM device_apps WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM command_states WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM relink_requests WHERE household_id = ? AND (old_device_id = ? OR new_device_id = ?)")
+      .bind(target.household_id, target.id, target.id),
     env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
@@ -1353,6 +1357,8 @@ async function deleteAccount(env, device) {
     "DELETE FROM safe_zones WHERE device_id = ?",
     "DELETE FROM commands WHERE device_id = ?",
     "DELETE FROM protection_events WHERE device_id = ?",
+    "DELETE FROM device_apps WHERE device_id = ?",
+    "DELETE FROM command_states WHERE device_id = ?",
     "DELETE FROM nonces WHERE device_id = ?",
     "DELETE FROM rate_limits WHERE device_id = ?",
   ];
@@ -1365,6 +1371,7 @@ async function deleteAccount(env, device) {
   stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
+  stmts.push(env.DB.prepare("DELETE FROM relink_requests WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
   // Account deletion erases its audit history too; no household/device identifiers remain.
