@@ -700,8 +700,6 @@ async function deleteDevice(request, env, device, bodyBytes) {
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
   if (!target.revoked_at) await unbindDevice(env, device.household_id, target, device.id);
 
-  await deletePhotoObjects(env, target.household_id, target.id);
-
   const stmts = [
     env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM device_status WHERE device_id = ?").bind(target.id),
@@ -720,15 +718,6 @@ async function deleteDevice(request, env, device, bodyBytes) {
   await env.DB.batch(stmts);
   await audit(env, device.household_id, device.id, "device_deleted", target.id, null);
   return json({ deleted: true, device_id: target.id }, 200);
-}
-
-/** Photos are rows in D1, so removing them is one statement per owner. */
-async function deletePhotoObjects(env, householdId, deviceId) {
-  if (deviceId) {
-    await env.DB.prepare("DELETE FROM photos WHERE household_id = ? AND device_id = ?").bind(householdId, deviceId).run();
-  } else {
-    await env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId).run();
-  }
 }
 
 async function queueCommand(env, device, bodyBytes) {
@@ -1150,7 +1139,6 @@ async function deleteAccount(env, device) {
     "DELETE FROM locations WHERE device_id = ?",
     "DELETE FROM safe_zones WHERE device_id = ?",
     "DELETE FROM commands WHERE device_id = ?",
-    "DELETE FROM photos WHERE device_id = ?",
     "DELETE FROM protection_events WHERE device_id = ?",
     "DELETE FROM nonces WHERE device_id = ?",
     "DELETE FROM rate_limits WHERE device_id = ?",
@@ -1160,6 +1148,7 @@ async function deleteAccount(env, device) {
   }
   // Profile pictures belong to the household, not to the device that uploaded them: a child's
   // picture was set by the parent, so deleting devices one by one would never reach it.
+  stmts.push(env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
@@ -1168,7 +1157,6 @@ async function deleteAccount(env, device) {
   // Account deletion erases its audit history too; no household/device identifiers remain.
   stmts.push(env.DB.prepare("DELETE FROM audit_log WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
-  await deletePhotoObjects(env, householdId);
   await env.DB.batch(stmts);
   return json({ deleted: true, devices: ids.length }, 200);
 }
