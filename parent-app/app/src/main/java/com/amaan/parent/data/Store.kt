@@ -63,6 +63,15 @@ class Store(context: Context) {
         get() = p.getInt(KEY_ZONE_RADIUS, 300)
         set(value) = p.edit().putInt(KEY_ZONE_RADIUS, value).apply()
 
+    /** Timestamp cursor for protection transition notifications; persisted to avoid duplicates. */
+    var lastProtectionAlertAt: Long
+        get() = p.getLong(KEY_PROTECTION_ALERT_TS, 0L)
+        set(value) = p.edit().putLong(KEY_PROTECTION_ALERT_TS, value).apply()
+
+    var protectionAlertsInitialized: Boolean
+        get() = p.getBoolean(KEY_PROTECTION_ALERTS_INITIALIZED, false)
+        set(value) = p.edit().putBoolean(KEY_PROTECTION_ALERTS_INITIALIZED, value).apply()
+
     var serviceEnabled: Boolean
         get() = p.getBoolean(KEY_SERVICE, true)
         set(value) = p.edit().putBoolean(KEY_SERVICE, value).apply()
@@ -108,6 +117,8 @@ class Store(context: Context) {
         private const val KEY_ZONE_LON = "zone_lon"
         private const val KEY_ZONE_RADIUS = "zone_radius"
         private const val KEY_SERVICE = "service_enabled"
+        private const val KEY_PROTECTION_ALERT_TS = "protection_alert_ts"
+        private const val KEY_PROTECTION_ALERTS_INITIALIZED = "protection_alerts_initialized"
         private const val KEY_STYLE = "style_url"
         private const val KEY_EVENTS = "events_cache"
     }
