@@ -28,6 +28,9 @@ const MAX_PHOTOS_PER_HOUSEHOLD = 60;
 // An avatar is downscaled to 512x512 JPEG on the phone before it is sent; this is the hard ceiling
 // the relay enforces regardless of what the phone claims to have done.
 const MAX_AVATAR_BYTES = 150 * 1024;
+// The app list is one row per package, and the whole list is replaced on every upload. A phone with
+// more launcher apps than this is not what this product was built for.
+const MAX_APPS = 500;
 
 /* ---------------------------------------------------------------- protection state */
 /**
@@ -418,6 +421,10 @@ async function handleRequest(request, env, ctx) {
         return await reportCommandState(request, env, device, bodyBytes);
       case "/v1/commands":
         return await listCommands(env, device, url);
+      case "/v1/apps":
+        return request.method === "POST"
+          ? await replaceApps(env, device, bodyBytes)
+          : await listApps(env, device, url);
       case "/v1/event":
         return await recordEvent(env, device, bodyBytes);
       case "/v1/protection":
@@ -651,6 +658,61 @@ async function ackCommand(env, device, bodyBytes) {
   ).bind(nowMs(), status, String(body.id), device.id).run();
   // Acking is idempotent: a repeat ack for the same command is not an error, it just changes nothing.
   return json({ ok: true, changed: result.meta ? result.meta.changes : 0 }, 200);
+}
+
+/* --------------------------------------------------------------- installed apps */
+
+/**
+ * The child replaces its whole app list. One batch: the old rows go and the new ones arrive
+ * together, so a parent never reads half a list. Duplicates and empty packages are dropped here
+ * rather than stored, and the label falls back to the package name when the phone sends none.
+ */
+async function replaceApps(env, device, bodyBytes) {
+  if (device.role !== "child") return json({ error: "child_only" }, 403);
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const body = parseJson(bodyBytes);
+  if (!body || !Array.isArray(body.apps)) return json({ error: "bad_request" }, 400);
+  if (body.apps.length > MAX_APPS) return json({ error: "too_many_apps", max: MAX_APPS }, 413);
+  const now = nowMs();
+  const rows = [];
+  const seen = new Set();
+  for (const raw of body.apps) {
+    const pkg = String((raw && raw.package) || "").trim().slice(0, 200);
+    if (!pkg || seen.has(pkg)) continue;
+    const label = String((raw && raw.label) || "").trim().slice(0, 120) || pkg;
+    seen.add(pkg);
+    rows.push({ pkg, label });
+  }
+  const stmts = [env.DB.prepare("DELETE FROM device_apps WHERE device_id = ?").bind(device.id)];
+  for (const r of rows) {
+    stmts.push(
+      env.DB.prepare(
+        "INSERT INTO device_apps (device_id, household_id, package, label, updated_at) VALUES (?, ?, ?, ?, ?)",
+      ).bind(device.id, device.household_id, r.pkg, r.label, now),
+    );
+  }
+  await env.DB.batch(stmts);
+  return json({ ok: true, count: rows.length }, 200);
+}
+
+/** The parent reads one child's app list, sorted the way a person reads it. */
+async function listApps(env, device, url) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ apps: [] }, 200);
+  const wanted = url.searchParams.get("device_id") || "";
+  if (!wanted) return json({ error: "bad_request" }, 400);
+  const target = await deviceRow(env, wanted);
+  if (!target || target.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
+  const rows = await env.DB.prepare(
+    "SELECT package, label, updated_at FROM device_apps WHERE device_id = ? ORDER BY label COLLATE NOCASE",
+  ).bind(target.id).all();
+  return json({
+    apps: (rows.results || []).map((r) => ({
+      package: r.package,
+      label: r.label,
+      updated_at: Number(r.updated_at),
+    })),
+  }, 200);
 }
 
 /* --------------------------------------------------------- block command state */
