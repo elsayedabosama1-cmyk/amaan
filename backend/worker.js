@@ -10,6 +10,8 @@
 
 const TS_WINDOW_SECONDS = 120;
 const CODE_TTL_MS = 10 * 60 * 1000;
+// Commands are actions, not durable policy state. Never deliver an action after it has gone stale.
+const COMMAND_TTL_MS = 24 * 60 * 60 * 1000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I: read out loud without mistakes
 const MAX_PHOTO_BYTES = 400 * 1024;
 const MAX_JSON_BYTES = 32 * 1024;
@@ -545,9 +547,19 @@ async function claimPairing(request, env, bodyBytes) {
     return json({ error: "code_expired" }, 410);
   }
 
-  await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ? AND household_id IS NULL")
+  const bound = await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ? AND household_id IS NULL AND revoked_at IS NULL")
     .bind(row.household_id, device.id)
     .run();
+  if (!bound.meta || bound.meta.changes !== 1) {
+    // The code was reserved above, but this device lost a concurrent pairing race. Release only
+    // the reservation made by this request; never reset a code another request has since changed.
+    await env.DB.prepare("UPDATE pair_codes SET used_at = NULL WHERE code = ? AND used_at = ? AND household_id = ?")
+      .bind(code, now, row.household_id)
+      .run();
+    const current = await deviceRow(env, device.id);
+    if (current && current.household_id) return json({ error: "already_paired" }, 409);
+    return json({ error: "pairing_conflict" }, 409);
+  }
   await env.DB.prepare("INSERT INTO device_bindings (id, household_id, device_id, bound_at) VALUES (?, ?, ?, ?)")
     .bind(newId("bind"), row.household_id, device.id, now)
     .run();
@@ -567,9 +579,15 @@ function parseJson(bytes) {
 async function nextCommand(env, device) {
   if (device.role !== "child") return json({ error: "child_only" }, 403);
   if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const cutoff = nowMs() - COMMAND_TTL_MS;
+  // Expire stale, unacknowledged actions before selecting the next one. This prevents an old
+  // location/photo/guard request from unexpectedly running after a child reconnects much later.
+  await env.DB.prepare(
+    "UPDATE commands SET acked_at = ?, status = 'expired' WHERE device_id = ? AND acked_at IS NULL AND created_at < ?",
+  ).bind(nowMs(), device.id, cutoff).run();
   const row = await env.DB.prepare(
-    "SELECT id, type, payload FROM commands WHERE device_id = ? AND acked_at IS NULL ORDER BY created_at LIMIT 1",
-  ).bind(device.id).first();
+    "SELECT id, type, payload FROM commands WHERE device_id = ? AND acked_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1",
+  ).bind(device.id, cutoff).first();
   if (!row) return new Response(null, { status: 204 });
   await env.DB.prepare("UPDATE commands SET attempts = attempts + 1 WHERE id = ?").bind(row.id).run();
   const command = { id: row.id, type: row.type };
@@ -660,6 +678,7 @@ async function deleteDevice(request, env, device, bodyBytes) {
     env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM protection_events WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
@@ -1100,6 +1119,7 @@ async function deleteAccount(env, device) {
     "DELETE FROM safe_zones WHERE device_id = ?",
     "DELETE FROM commands WHERE device_id = ?",
     "DELETE FROM photos WHERE device_id = ?",
+    "DELETE FROM protection_events WHERE device_id = ?",
     "DELETE FROM nonces WHERE device_id = ?",
     "DELETE FROM rate_limits WHERE device_id = ?",
   ];
