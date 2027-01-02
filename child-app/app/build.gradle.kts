@@ -37,7 +37,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = buildVersionCode
-        versionName = "0.4.0"
+        versionName = "0.4.1"
 
         // The relay address is compiled in, not typed on the phone: a release build has no field to
         // edit, so nobody who picks up the phone can point this app at their own server and become
