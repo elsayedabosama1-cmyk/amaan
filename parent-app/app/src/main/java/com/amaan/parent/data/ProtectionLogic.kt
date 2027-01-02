@@ -21,6 +21,13 @@ enum class ProtectionState(val raw: String) {
     /** Silent for a long time, or never heard from at all: the protection is not working. */
     STOPPED("stopped"),
 
+    /**
+     * The parent asked for this device to be linked again and the relay is waiting for a device to
+     * claim the code. This state is declared, never inferred: silence alone can never produce it,
+     * because silence looks the same whether the phone is off, offline or wiped.
+     */
+    RELINKING("relinking"),
+
     /** The relay did not answer, or answered something this build does not know. */
     UNKNOWN("unknown");
 
@@ -38,7 +45,9 @@ data class ProtectionChild(
     val lastSeenAt: Long,
     val lastLat: Double?,
     val lastLon: Double?,
-    val lastLocationAt: Long
+    val lastLocationAt: Long,
+    /** The open relink for this device, when there is one. */
+    val relink: Relink? = null
 )
 
 /**
@@ -71,6 +80,9 @@ data class Protection(
     fun worst(): ProtectionState = when {
         children.isEmpty() -> ProtectionState.UNKNOWN
         children.any { it.state == ProtectionState.STOPPED } -> ProtectionState.STOPPED
+        // A device waiting to be linked again is not protected, but it is not a surprise either:
+        // someone is already doing something about it, so it ranks below a device that just stopped.
+        children.any { it.state == ProtectionState.RELINKING } -> ProtectionState.RELINKING
         children.any { it.state == ProtectionState.PAUSED } -> ProtectionState.PAUSED
         children.any { it.state == ProtectionState.UNKNOWN } -> ProtectionState.UNKNOWN
         else -> ProtectionState.PROTECTED
@@ -115,7 +127,8 @@ object ProtectionLogic {
                         lastSeenAt = o.optLong("last_seen", 0L),
                         lastLat = location?.takeIf { it.has("lat") }?.optDouble("lat"),
                         lastLon = location?.takeIf { it.has("lon") }?.optDouble("lon"),
-                        lastLocationAt = location?.optLong("ts", 0L) ?: 0L
+                        lastLocationAt = location?.optLong("ts", 0L) ?: 0L,
+                        relink = RelinkLogic.parse(o.optJSONObject("relink"), id)
                     )
                 )
             }
@@ -141,11 +154,30 @@ object ProtectionLogic {
         return Protection(now, children, alerts.sortedByDescending { it.ts })
     }
 
+    /**
+     * How old a state may be before it stops being "now". The app polls every few seconds while it
+     * is open, so five minutes of no fresh answer means the network is gone, and the screen must say
+     * that instead of showing the last answer as if it were live.
+     */
+    const val FRESH_WINDOW_MS = 5 * 60 * 1000L
+
+    /** True when the state on screen was read too long ago to be presented as the current one. */
+    fun stale(protectionNowMs: Long, nowMs: Long): Boolean =
+        protectionNowMs <= 0L || nowMs - protectionNowMs > FRESH_WINDOW_MS
+
+    /** The headline when the answer itself is old: what is known, and that it is old. */
+    fun staleTitle(state: ProtectionState): String = "آخر حالة معروفة: ${title(state)}"
+
+    fun staleDetail(protectionNowMs: Long, nowMs: Long): String =
+        if (protectionNowMs <= 0L) "لسه ما وصلتش حالة من الخادم. اسحب لتحديث."
+        else "مفيش تحديث من الخادم ${ago(protectionNowMs, nowMs)} — الحالة اللي فوق مش لحظية."
+
     /** The headline. Short, and never a claim the relay did not make. */
     fun title(state: ProtectionState): String = when (state) {
         ProtectionState.PROTECTED -> "محمي"
         ProtectionState.PAUSED -> "الجهاز مش متصل"
         ProtectionState.STOPPED -> "الحماية متوقفة"
+        ProtectionState.RELINKING -> "في انتظار إعادة الربط"
         ProtectionState.UNKNOWN -> "الحالة مش معروفة"
     }
 
@@ -156,6 +188,8 @@ object ProtectionLogic {
             "مفيش اتصال من الجهاز دلوقتي. ده ممكن يكون نت مقطوع، أو الجهاز مقفول، أو التطبيق مش شغال — مش دليل إنه اتشال."
         ProtectionState.STOPPED ->
             "الجهاز ما بعتش أي إشارة من فترة طويلة. الحماية مش شغالة لحد ما يرجع يتصل."
+        ProtectionState.RELINKING ->
+            "إنت طلبت إعادة ربط الجهاز. الحماية هترجع أول ما الموبايل يدخل الكود — أو ترجع الحالة زي ما كانت لو الطلب خلص وقته."
         ProtectionState.UNKNOWN -> "لسه ما وصلتش حالة من الخادم. اسحب لتحديث."
     }
 
@@ -187,6 +221,12 @@ object ProtectionLogic {
             "لو التطبيق موجود بس واقف، افتحه وامنحه صلاحية العمل في الخلفية ومنع إيقاف التطبيق.",
             "لحد ما الجهاز يرجع يتصل، اعتبر إن الحماية مش شغالة."
         )
+        ProtectionState.RELINKING -> listOf(
+            "افتح موبايل الطفل، ولو تطبيق أمان مش متثبت ثبّته تاني.",
+            "افتح التطبيق واختار «ربط جهاز»، وادخل الكود اللي في شاشة الحماية.",
+            "لو الكود خلص وقته، اطلب «أعد الربط» تاني من نفس الشاشة.",
+            "أول ما الجهاز يتربط، الحالة هترجع «محمي» لوحدها."
+        )
         ProtectionState.UNKNOWN -> listOf(
             "اسحب لتحديث الشاشة.",
             "لو الحالة فضلت مش معروفة، اتأكد إن رابط الخادم صح في الإعدادات."
@@ -207,6 +247,8 @@ object ProtectionLogic {
             ProtectionState.PAUSED -> "$name مش متصل من وقت. الحماية مش مؤكدة دلوقتي."
             ProtectionState.STOPPED -> "$name: الحماية متوقفة — مفيش إشارة من فترة طويلة."
             ProtectionState.PROTECTED -> "$name رجع يتصل، والحماية شغالة تاني."
+            // The parent's own action is not news, and the claim has its own notification.
+            ProtectionState.RELINKING -> null
             ProtectionState.UNKNOWN -> null
         }
     }
@@ -218,6 +260,7 @@ object ProtectionLogic {
             ProtectionState.PAUSED -> "انقطاع الاتصال بجهاز الطفل"
             ProtectionState.STOPPED -> "الحماية متوقفة"
             ProtectionState.PROTECTED -> "رجعت الاتصال"
+            ProtectionState.RELINKING -> null
             ProtectionState.UNKNOWN -> null
         }
     }

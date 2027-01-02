@@ -19,6 +19,9 @@ class RelayTransport(private val client: RelayClient) : RemoteTransport {
                 .put("type", "status")
                 .put("battery", status.batteryPct)
                 .put("locked", status.locked)
+                // The parent shows this so the two people can compare eleven characters and be sure
+                // the phone they are looking at is the phone in their hand.
+                .put("fp", client.fingerprint())
                 .put("ts", System.currentTimeMillis())
         )
         Unit
@@ -64,6 +67,11 @@ class RelayTransport(private val client: RelayClient) : RemoteTransport {
         }
         // The capture is kept, not deleted: the caller queues it and retries when the channel is back.
         false
+    }
+
+    override suspend fun sendApps(apps: List<Pair<String, String>>) = withContext(Dispatchers.IO) {
+        client.postApps(apps)
+        Unit
     }
 
     private fun accepted(code: Int): Boolean = code == 200 || code == 201

@@ -37,7 +37,17 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = buildVersionCode
-        versionName = "0.2.10"
+        versionName = "0.4.0"
+
+        // The relay address is compiled in, not typed on the phone: a release build has no field to
+        // edit, so nobody who picks up the phone can point this app at their own server and become
+        // "the parent". CI or a local build may override it; the fallback is the relay this build
+        // line has always used, and the real production address belongs in the build that ships.
+        val relayUrl = (System.getenv("AMAAN_RELAY_URL")
+            ?: (findProperty("amaanRelayUrl") as String?))
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://amaan-backend.elsayedabosama1.workers.dev"
+        buildConfigField("String", "RELAY_URL", "\"$relayUrl\"")
     }
 
     signingConfigs {
@@ -73,7 +83,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        // Settings reads BuildConfig.RELAY_URL and BuildConfig.DEBUG to decide whether the relay
+        // address may be edited at all.
+        buildConfig = true
+    }
     testOptions {
         unitTests.isReturnDefaultValues = true
         // Roborazzi needs real Android resources to render the app's own screens.

@@ -12,8 +12,24 @@ sealed interface Command {
     data object StopGuard : Command
     /** Live camera stream, on or off. */
     data class Stream(val on: Boolean) : Command
+    /** Stop one app on this phone until [until] (0 = until the parent lifts it). */
+    data class Block(val pkg: String, val until: Long) : Command
+    /** Lift a block now, whatever its end time says. */
+    data class Unblock(val pkg: String) : Command
     data object Help : Command
 }
+
+/**
+ * What the phone tells the relay about a command it just carried out.
+ *
+ * [state] is only meaningful for block/unblock commands, where the parent needs to see the real
+ * lifecycle (received, active, expired, failed) instead of a plain "done".
+ */
+data class CommandOutcome(
+    val state: String? = null,
+    val reason: String? = null,
+    val ok: Boolean = true,
+)
 
 object Router {
     private fun norm(s: String) = s.trim().lowercase()

@@ -23,7 +23,9 @@ data class GeoPoint(val lat: Double, val lon: Double)
  */
 private val PAYLOAD_KEYS = listOf(
     "battery", "locked", "lat", "lon", "accuracy", "kind", "message",
-    "ts", "bytes", "sha256", "live", "online"
+    "ts", "bytes", "sha256", "live", "online",
+    // The child's key fingerprint, so the parent can compare it with the phone in their hand.
+    "fp"
 )
 
 private fun payloadOf(o: JSONObject): JSONObject? {

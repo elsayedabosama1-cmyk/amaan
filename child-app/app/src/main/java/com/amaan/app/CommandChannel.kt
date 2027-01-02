@@ -37,7 +37,7 @@ import java.util.concurrent.TimeUnit
 class CommandChannel(
     private val ctx: Context,
     private val client: RelayClient,
-    private val onCommand: suspend (Command) -> Unit,
+    private val onCommand: suspend (Command, String) -> CommandOutcome,
     private val onRevoked: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -179,6 +179,31 @@ class CommandChannel(
         val type = command.optString("type", "?")
         val settings = Settings(ctx)
 
+        // Nothing runs before this check. The relay sees every command before this phone does, so
+        // "it came through the relay" proves nothing about who wrote it: only the parent's signature
+        // does. A command with no signature, a stale one, one signed for another relay or another
+        // child, or one whose payload was changed on the way, is refused and reported.
+        val exp = command.optLong("exp", 0L)
+        val verdict = CommandAuth.check(
+            parentJwk = settings.parentPubkey.takeIf { it.isNotBlank() },
+            expectedAudience = CommandAuth.audienceOf(settings.relayUrl),
+            expectedDeviceId = settings.deviceId,
+            incoming = CommandAuth.Incoming(
+                clientId = command.optString("client_id").ifBlank { null },
+                type = type,
+                deviceId = command.optString("device_id").ifBlank { null },
+                exp = exp,
+                signature = command.optString("sig").ifBlank { null },
+                payload = command.optJSONObject("payload"),
+                audience = command.optString("aud").ifBlank { null },
+            ),
+            now = System.currentTimeMillis(),
+        )
+        if (!verdict.ok) {
+            refuse(id, type, source, verdict.reason ?: "unknown")
+            return
+        }
+
         if (settings.alreadyDone(id)) {
             // Re-served by the relay: ack it again so it leaves the queue, but do not run it twice.
             runCatching { client.ack(id, executed = true) }
@@ -195,8 +220,9 @@ class CommandChannel(
         scope.launch {
             var outcome = "اتنفذ"
             var reason = ""
+            var result = CommandOutcome()
             try {
-                onCommand(map(command))
+                result = onCommand(map(command), id)
             } catch (e: IgnoredCommand) {
                 outcome = "اتجاهل"
                 reason = e.message ?: "اتجاهل"
@@ -206,11 +232,40 @@ class CommandChannel(
             } finally {
                 // Ack in every case: the relay only drops a command when it hears back, and an
                 // un-acked one blocks every command queued behind it.
-                runCatching { client.ack(id, executed = outcome != "فشل") }
-                settings.markDone(id)
+                runCatching {
+                    client.ack(
+                        id,
+                        executed = outcome != "فشل" && result.ok,
+                        state = result.state,
+                        reason = result.reason ?: reason.ifBlank { null },
+                    )
+                }
+                settings.markDone(id, exp)
                 inFlight.remove(id)
                 CommandLog.add(ctx, CommandLogEntry(System.currentTimeMillis(), id, type, source, outcome, reason))
             }
+        }
+    }
+
+    /**
+     * A command that is not the parent's. It is acked so it leaves the relay's queue (an un-acked
+     * command blocks every command behind it), logged with the reason, and reported to the parent at
+     * most once an hour — the person who needs to know is the parent whose command was replaced, not
+     * whoever is writing to the relay.
+     */
+    private fun refuse(id: String, type: String, source: String, reason: String) {
+        val settings = Settings(ctx)
+        val words = CommandAuth.text(reason)
+        runCatching { client.ack(id, executed = false, reason = reason) }
+        CommandLog.add(
+            ctx,
+            CommandLogEntry(System.currentTimeMillis(), id, type, source, "اترفض", words),
+        )
+        val now = System.currentTimeMillis()
+        if (now - settings.lastRefusedAlertAt < REFUSED_ALERT_GAP_MS) return
+        settings.lastRefusedAlertAt = now
+        scope.launch {
+            runCatching { TransportHolder.current.sendAlert("command_refused", words) }
         }
     }
 
@@ -227,6 +282,11 @@ class CommandChannel(
                 radiusMeters = (payload?.optInt("radius_m", 500) ?: 500).toFloat(),
             )
             "clear_zone" -> Command.ClearZone
+            "block" -> Command.Block(
+                pkg = payload?.optString("package", "") ?: "",
+                until = payload?.optLong("until", 0L) ?: 0L,
+            )
+            "unblock" -> Command.Unblock(pkg = payload?.optString("package", "") ?: "")
             "stream_start" -> Command.Stream(on = true)
             "stream_stop" -> Command.Stream(on = false)
             "stop_guard" -> Command.StopGuard
@@ -237,6 +297,9 @@ class CommandChannel(
     companion object {
         /** Fixed poll cadence. Ten seconds is fast enough to feel instant and cheap enough for D1. */
         private const val POLL_MS = 12_000L
+
+        /** At most one "your command was refused" alert an hour. */
+        private const val REFUSED_ALERT_GAP_MS = 60 * 60 * 1000L
     }
 }
 

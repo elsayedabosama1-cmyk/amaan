@@ -1,8 +1,29 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// Signing material comes from the environment (CI) or from keystore.properties on the machine that
+// builds. Neither is committed. Without it the build is debug-signed, which cannot update a real
+// install: Android refuses an APK whose signature differs from the installed one.
+val localSigning = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) FileInputStream(f).use { load(it) }
+}
+
+fun signingValue(envName: String, propName: String): String? =
+    (System.getenv(envName) ?: localSigning.getProperty(propName))?.takeIf { it.isNotBlank() }
+
+val parentKeyStorePath = signingValue("AMAAN_PARENT_KEYSTORE_PATH", "parentStoreFile")
+val parentKeyStorePassword = signingValue("AMAAN_PARENT_STORE_PASSWORD", "parentStorePassword")
+val parentKeyAliasValue = signingValue("AMAAN_PARENT_KEY_ALIAS", "parentKeyAlias")
+val parentKeyPasswordValue = signingValue("AMAAN_PARENT_KEY_PASSWORD", "parentKeyPassword")
+val parentSigningReady = parentKeyStorePath != null && parentKeyStorePassword != null &&
+    parentKeyAliasValue != null && parentKeyPasswordValue != null && file(parentKeyStorePath).exists()
 
 android {
     namespace = "com.amaan.parent"
@@ -12,8 +33,8 @@ android {
         applicationId = "com.amaan.parent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.1.9"
+        versionCode = 13
+        versionName = "1.3.1"
         resourceConfigurations += listOf("ar", "en")
 
         // Optional single-ABI build for a small installable APK:
@@ -23,14 +44,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (parentSigningReady) {
+            create("amaan") {
+                storeFile = file(parentKeyStorePath!!)
+                storePassword = parentKeyStorePassword
+                keyAlias = parentKeyAliasValue
+                keyPassword = parentKeyPasswordValue
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
+            if (parentSigningReady) signingConfig = signingConfigs.getByName("amaan")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (parentSigningReady) signingConfig = signingConfigs.getByName("amaan")
             // Only for handing a test build to a phone; a real release needs your own keystore.
             if (findProperty("debugSignRelease") == "true") {
                 signingConfig = signingConfigs.getByName("debug")

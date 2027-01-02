@@ -88,7 +88,7 @@ fun SetupScreen(
                     value = url,
                     onValueChange = { url = it },
                     label = { Text("رابط الخادم") },
-                    placeholder = { Text("https://amaan-relay.<account>.workers.dev") },
+                    placeholder = { Text("https://amaan-backend.elsayedabosama1.workers.dev") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth()
