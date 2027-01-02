@@ -47,6 +47,9 @@ import androidx.compose.ui.unit.sp
 import com.amaan.parent.data.ChildView
 import com.amaan.parent.data.ChildViews
 import com.amaan.parent.data.RepoState
+import com.amaan.parent.data.Protection
+import com.amaan.parent.data.ProtectionLogic
+import com.amaan.parent.data.ProtectionState
 
 /* ------------------------------------------------------------------ palette */
 
@@ -127,12 +130,14 @@ fun HomeScreen(
         )
         HouseholdBanner(
             state = state,
-            childCount = kids.size
+            childCount = kids.size,
+            protection = state.protection
         )
         ChildrenSection(
             kids = kids,
             avatars = state.avatars,
             selectedId = state.selectedChildId,
+            protection = state.protection,
             onSelect = onSelectChild,
             onOpen = onOpenChild,
             onAddChild = onAddChild,
@@ -262,8 +267,10 @@ private fun IconButtonBox(onClick: () -> Unit, content: @Composable () -> Unit) 
 /* ------------------------------------------------------- household banner */
 
 @Composable
-private fun HouseholdBanner(state: RepoState, childCount: Int) {
-    val healthy = state.sync.ok == true
+private fun HouseholdBanner(state: RepoState, childCount: Int, protection: Protection) {
+    val protectionState = protection.worst()
+    val protectionKnown = protection.known && childCount > 0
+    val healthy = if (protectionKnown) protectionState == ProtectionState.PROTECTED else state.sync.ok == true
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -301,8 +308,12 @@ private fun HouseholdBanner(state: RepoState, childCount: Int) {
                 Text(
                     when {
                         childCount == 0 -> "مفيش أجهزة مربوطة"
-                        healthy -> "جميع الأجهزة بحالة جيدة"
-                        else -> "مفيش اتصال بالسيرفر"
+                        !protectionKnown && state.sync.ok == true -> "جاري التحقق من الحماية"
+                        !protectionKnown -> "مفيش اتصال بالسيرفر"
+                        protectionState == ProtectionState.PROTECTED -> "حماية أجهزة الأبناء شغالة"
+                        protectionState == ProtectionState.PAUSED -> "فيه جهاز غير متصل"
+                        protectionState == ProtectionState.STOPPED -> "الحماية متوقفة على جهاز"
+                        else -> "حالة الحماية غير معروفة"
                     },
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
@@ -311,8 +322,8 @@ private fun HouseholdBanner(state: RepoState, childCount: Int) {
                 Text(
                     when {
                         childCount == 0 -> "اربط جهاز ابنك عشان الحماية تبدأ"
-                        healthy -> "حمايتك وأسرتك في أمان"
-                        else -> state.sync.lastError ?: "جرّب تحديث"
+                        protectionKnown -> ProtectionLogic.detail(protectionState)
+                        else -> state.sync.lastError ?: "جاري قراءة حالة الحماية من الخادم"
                     },
                     fontSize = 12.sp,
                     color = DesignColors.MutedText
@@ -323,7 +334,14 @@ private fun HouseholdBanner(state: RepoState, childCount: Int) {
                 color = if (healthy) DesignColors.GreenPill else Color(0xFFFFE3E3)
             ) {
                 Text(
-                    if (healthy) "مستقرة" else "متوقفة",
+                    when {
+                        !protectionKnown && healthy -> "اتصال سليم"
+                        !protectionKnown -> "غير متاحة"
+                        protectionState == ProtectionState.PROTECTED -> "محمي"
+                        protectionState == ProtectionState.PAUSED -> "غير متصل"
+                        protectionState == ProtectionState.STOPPED -> "متوقفة"
+                        else -> "غير معروفة"
+                    },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -341,6 +359,7 @@ private fun ChildrenSection(
     kids: List<ChildView>,
     avatars: Map<String, String>,
     selectedId: String?,
+    protection: Protection,
     onSelect: (String) -> Unit,
     onOpen: (String) -> Unit,
     onAddChild: () -> Unit,
@@ -365,6 +384,7 @@ private fun ChildrenSection(
                 child = child,
                 avatarPath = avatars[child.id],
                 selected = child.id == selectedId,
+                protectionState = protection.forDevice(child.id)?.state,
                 onSelect = { onSelect(child.id) },
                 onOpen = { onOpen(child.id) },
                 onPickAvatar = { onPickAvatar(child.id) }
@@ -403,6 +423,7 @@ private fun ChildCard(
     child: ChildView,
     avatarPath: String?,
     selected: Boolean,
+    protectionState: ProtectionState? = null,
     onSelect: () -> Unit,
     onOpen: () -> Unit,
     onPickAvatar: () -> Unit
@@ -436,7 +457,7 @@ private fun ChildCard(
                     Text(child.name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = DesignColors.Navy)
                     Text("جهاز الطفل المرتبط", fontSize = 11.sp, color = DesignColors.MutedText)
                 }
-                StatusPill(online = child.lastSeenAt > 0)
+                StatusPill(state = protectionState)
             }
 
             Box(
@@ -518,10 +539,18 @@ private fun StatDivider() {
 }
 
 @Composable
-private fun StatusPill(online: Boolean) {
+private fun StatusPill(state: ProtectionState?) {
+    val protected = state == ProtectionState.PROTECTED
+    val label = when (state) {
+        ProtectionState.PROTECTED -> "متصل"
+        ProtectionState.PAUSED -> "غير متصل"
+        ProtectionState.STOPPED -> "الحماية متوقفة"
+        ProtectionState.UNKNOWN, null -> "الحالة غير معروفة"
+    }
+    val tint = if (protected) DesignColors.GreenText else DesignColors.AlertWarn
     Surface(
         shape = RoundedCornerShape(20.dp),
-        color = if (online) DesignColors.GreenPill else Color(0xFFECEFF3)
+        color = if (protected) DesignColors.GreenPill else Color(0xFFFFE3E3)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -531,13 +560,13 @@ private fun StatusPill(online: Boolean) {
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(if (online) DesignColors.GreenText else DesignColors.MutedText)
+                    .background(tint)
             )
             Text(
-                if (online) "  متصل" else "  غير متصل",
+                "  $label",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (online) DesignColors.GreenText else DesignColors.MutedText
+                color = tint
             )
         }
     }
@@ -742,6 +771,7 @@ fun ChildrenTab(
                         child = child,
                         avatarPath = state.avatars[child.id],
                         selected = child.id == state.selectedChildId,
+                        protectionState = state.protection.forDevice(child.id)?.state,
                         onSelect = { onSelectChild(child.id) },
                         onOpen = { onOpenChild(child.id) },
                         onPickAvatar = {
