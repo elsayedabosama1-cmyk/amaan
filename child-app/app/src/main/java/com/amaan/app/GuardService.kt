@@ -59,11 +59,14 @@ class GuardService : LifecycleService() {
         nm.createNotificationChannel(NotificationChannel("amaan_guard", "أمان", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel("amaan_alert", "أمان - تنبيهات", NotificationManager.IMPORTANCE_HIGH))
 
-        if (Settings(this).paired) startChannel()
+        if (ConsentStore(this).isActive && Settings(this).paired) startChannel()
     }
 
     /** Opens the command socket and the polling fallback. Safe to call twice. */
     private fun startChannel() {
+        // Consent is checked at the service boundary too: onCreate can run before onStartCommand,
+        // and no socket/polling request may start before the monitored person has accepted disclosure.
+        if (!ConsentStore(this).isActive) return
         if (channel != null) return
         val settings = Settings(this)
         if (!settings.paired) return
@@ -89,7 +92,7 @@ class GuardService : LifecycleService() {
         val settings = Settings(this)
         val name = settings.childName
         val notif = NotificationCompat.Builder(this, "amaan_guard")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(R.drawable.ic_stat_amaan)
             .setContentTitle("أمان شغال")
             .setContentText("$name عارفة إن الجهاز ده متابَع من والدها")
             .setOngoing(true)
