@@ -668,6 +668,10 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   db.prepare("INSERT INTO locations (id, device_id, household_id, lat, lon, accuracy, ts) VALUES (?, ?, ?, ?, ?, ?, ?)").run("loc-new", kid.id, v3.householdId, 30, 31, 5, now - 3 * DAY);
   db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-old", v3.householdId, kid.id, "status", now - 91 * DAY);
   db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-new", v3.householdId, kid.id, "status", now - 5 * DAY);
+  db.prepare("INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("prot-old", v3.householdId, kid.id, "stopped", "protected", now - 91 * DAY);
+  db.prepare("INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("prot-new", v3.householdId, kid.id, "paused", "protected", now - 5 * DAY);
   db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-old", v3.householdId, v3.parent.id, "register", kid.id, now - 181 * DAY);
   db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-new", v3.householdId, v3.parent.id, "register", kid.id, now - 100 * DAY);
   db.prepare("INSERT INTO commands (id, household_id, device_id, type, created_at, acked_at) VALUES (?, ?, ?, ?, ?, ?)").run("cmd-old-acked", v3.householdId, kid.id, "photo_back", now - 40 * DAY, now - 39 * DAY);
@@ -686,11 +690,14 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("retention: a 31-day-old location is deleted", rowsOf("SELECT id FROM locations WHERE id = 'loc-old'").length === 0, "loc-old");
   check("retention: a 3-day-old location is kept", rowsOf("SELECT id FROM locations WHERE id = 'loc-new'").length === 1, "loc-new");
   check("retention: a 91-day-old event is deleted and a 5-day-old one kept", rowsOf("SELECT id FROM events WHERE id = 'ev-old'").length === 0 && rowsOf("SELECT id FROM events WHERE id = 'ev-new'").length === 1, "events");
+  check("retention: protection transitions older than 90 days are deleted while recent ones are kept",
+    rowsOf("SELECT id FROM protection_events WHERE id = 'prot-old'").length === 0 &&
+    rowsOf("SELECT id FROM protection_events WHERE id = 'prot-new'").length === 1, "protection_events");
   check("retention: audit rows remain for active accounts until account deletion", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 1 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
   check("retention: old and fetched photos are deleted, while a fresh un-fetched photo is kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", fetchedPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
-  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 5, "runs");
+  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
 }
 
 // ---------------------------------------------------------------- 24. photo quotas and the storage counter
@@ -826,7 +833,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   const res = await requestAndSweep();
   check(
     "lazy: a request with no previous sweep runs it, and the response is still a healthy 200",
-    res.status === 200 && sweepRows() === 5 && markerRows() === 1,
+    res.status === 200 && sweepRows() === 6 && markerRows() === 1,
     `status=${res.status} runs=${sweepRows()} markers=${markerRows()}`,
   );
 
@@ -846,7 +853,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await requestAndSweep();
   check(
     "lazy: once 24h have passed, the next request sweeps again",
-    sweepRows() === afterFirst + 5,
+    sweepRows() === afterFirst + 6,
     `runs=${sweepRows()} expected=${afterFirst + 6}`,
   );
 
@@ -857,7 +864,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   await Promise.all(pending);
   check(
     "lazy: five concurrent requests sweep once, not five times",
-    sweepRows() === 5 && markerRows() === 1,
+    sweepRows() === 6 && markerRows() === 1,
     `runs=${sweepRows()} markers=${markerRows()}`,
   );
 }
@@ -1089,10 +1096,16 @@ function jpegBytes(n, seed = 1) {
   check("avatar: another household cannot touch this child's picture",
     stranger.status === 403 && stranger.body.error === "not_your_device", JSON.stringify(stranger.body));
 
+  await call(parent, "GET", "/v1/protection");
+  const protectionBefore = db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(kidA.id);
+  check("device deletion: protection history exists before deletion", protectionBefore.n > 0, String(protectionBefore.n));
   const deleted = await call(parent, "DELETE", "/v1/device", { device_id: kidA.id });
   const goneRow = db.prepare("SELECT COUNT(*) AS n FROM avatars WHERE device_id = ?").get(kidA.id);
+  const goneProtection = db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(kidA.id);
   check("avatar: deleting the device removes its picture too",
     deleted.status === 200 && goneRow && goneRow.n === 0, JSON.stringify(goneRow));
+  check("device deletion: protection history is erased with the device",
+    goneProtection && goneProtection.n === 0, JSON.stringify(goneProtection));
 }
 
 // --------------------------------------------- 28. deleting an account leaves nothing behind
@@ -1110,6 +1123,7 @@ function jpegBytes(n, seed = 1) {
   await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "lock" });
   await putAvatar(hh.parent, jpegBytes(2048, 42), kid.id);
   await putAvatar(hh.parent, jpegBytes(2048, 43));
+  await call(hh.parent, "GET", "/v1/protection");
 
   const hhId = hh.householdId;
   const one = (sql, arg) => (db.prepare(sql).get(arg) || {}).n || 0;
@@ -1121,10 +1135,21 @@ function jpegBytes(n, seed = 1) {
       one("SELECT COUNT(*) AS n FROM events WHERE household_id = ?", hhId) > 0,
     "no data to delete");
 
+  // Isolate the expiry assertion from earlier pending commands in this same household.
+  db.prepare("UPDATE commands SET acked_at = ?, status = 'executed' WHERE device_id = ? AND acked_at IS NULL")
+    .run(Date.now(), kid.id);
+  const stale = await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "location" });
+  db.prepare("UPDATE commands SET created_at = ? WHERE id = ?").run(Date.now() - 25 * 60 * 60 * 1000, stale.body.id);
+  const staleNext = await call(kid, "GET", "/v1/command/next");
+  const staleRow = db.prepare("SELECT status, acked_at FROM commands WHERE id = ?").get(stale.body.id);
+  check("commands: a stale action is never delivered after reconnect",
+    staleNext.status === 204 && staleRow.status === "expired" && staleRow.acked_at != null,
+    JSON.stringify({ status: staleNext.status, row: staleRow }));
+
   const del = await call(hh.parent, "DELETE", "/v1/account", {});
   check("account: deletion succeeds", del.status === 200, `${del.status} ${JSON.stringify(del.body)}`);
 
-  const byHousehold = ["avatars", "photos", "events", "commands", "locations", "device_status",
+  const byHousehold = ["avatars", "protection_events", "photos", "events", "commands", "locations", "device_status",
     "safe_zones", "pair_codes", "device_bindings", "audit_log"];
   for (const table of byHousehold) {
     const n = one(`SELECT COUNT(*) AS n FROM ${table} WHERE household_id = ?`, hhId);

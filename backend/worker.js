@@ -10,6 +10,8 @@
 
 const TS_WINDOW_SECONDS = 120;
 const CODE_TTL_MS = 10 * 60 * 1000;
+// Commands are actions, not durable policy state. Never deliver an action after it has gone stale.
+const COMMAND_TTL_MS = 24 * 60 * 60 * 1000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I: read out loud without mistakes
 const MAX_PHOTO_BYTES = 400 * 1024;
 const MAX_JSON_BYTES = 32 * 1024;
@@ -67,6 +69,37 @@ function json(body, status = 200, extra = {}) {
     status,
     headers: { "content-type": "application/json; charset=utf-8", ...extra },
   });
+}
+
+/** Read at most the route's declared limit, including chunked bodies without Content-Length. */
+async function readBodyLimited(request, limit) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > limit) return { tooLarge: true };
+  if (!request.body) return { bytes: new Uint8Array(0), tooLarge: false };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, tooLarge: false };
 }
 
 function b64uToBytes(s) {
@@ -337,7 +370,8 @@ async function handleRequest(request, env, ctx) {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
         return json({ ok: !!(row && row.ok === 1), service: "amaan-backend", db: "ok", time: nowMs() });
       } catch (e) {
-        return json({ ok: false, service: "amaan-backend", db: "error", detail: String(e && e.message ? e.message : e) }, 503);
+        console.error("amaan_health_database_error", e);
+        return json({ ok: false, service: "amaan-backend", db: "error" }, 503);
       }
     }
 
@@ -348,18 +382,17 @@ async function handleRequest(request, env, ctx) {
       return json({ error: "photos_are_live_only", message: "photos are delivered live and never stored" }, 410);
     }
 
-    const isWrite = request.method !== "GET";
-    const bodyBytes = isWrite ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
-    // A photo is the only route allowed a large body; everything else is a small JSON document and
-    // has no reason to be bigger. Without this, one request could try to write a row past D1's 2 MB
-    // limit and turn a client mistake into a 500.
-    // The avatar route carries an image, not JSON, so it gets the avatar ceiling instead of the
-    // small JSON one; anything above it is refused before the handler ever runs.
+    // A photo is the only route allowed a large body. Enforce the limit while streaming, not
+    // after arrayBuffer() has already allocated an attacker-controlled amount of memory.
     const bodyLimit = path === "/v1/photo" ? MAX_PHOTO_BYTES : path === "/v1/avatar" ? MAX_AVATAR_BYTES : MAX_JSON_BYTES;
-    if (bodyBytes.length > bodyLimit) {
+    const read = request.method === "GET"
+      ? { bytes: new Uint8Array(0), tooLarge: false }
+      : await readBodyLimited(request, bodyLimit);
+    if (read.tooLarge) {
       const tooLarge = path === "/v1/photo" ? "photo_too_large" : path === "/v1/avatar" ? "avatar_too_large" : "payload_too_large";
       return json({ error: tooLarge, max: bodyLimit }, 413);
     }
+    const bodyBytes = read.bytes;
 
     if (path === "/v1/register") return await register(request, env, bodyBytes);
     if (path === "/v1/pair/claim") return await claimPairing(request, env, bodyBytes);
@@ -425,7 +458,8 @@ async function handleRequest(request, env, ctx) {
         return json({ error: "not_found" }, 404);
     }
   } catch (e) {
-    return json({ error: "server_error", detail: String(e && e.message ? e.message : e) }, 500);
+    console.error("amaan_request_failed", { path, error: String(e && e.message ? e.message : e) });
+    return json({ error: "server_error" }, 500);
   }
 }
 
@@ -545,9 +579,19 @@ async function claimPairing(request, env, bodyBytes) {
     return json({ error: "code_expired" }, 410);
   }
 
-  await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ? AND household_id IS NULL")
+  const bound = await env.DB.prepare("UPDATE devices SET household_id = ? WHERE id = ? AND household_id IS NULL AND revoked_at IS NULL")
     .bind(row.household_id, device.id)
     .run();
+  if (!bound.meta || bound.meta.changes !== 1) {
+    // The code was reserved above, but this device lost a concurrent pairing race. Release only
+    // the reservation made by this request; never reset a code another request has since changed.
+    await env.DB.prepare("UPDATE pair_codes SET used_at = NULL WHERE code = ? AND used_at = ? AND household_id = ?")
+      .bind(code, now, row.household_id)
+      .run();
+    const current = await deviceRow(env, device.id);
+    if (current && current.household_id) return json({ error: "already_paired" }, 409);
+    return json({ error: "pairing_conflict" }, 409);
+  }
   await env.DB.prepare("INSERT INTO device_bindings (id, household_id, device_id, bound_at) VALUES (?, ?, ?, ?)")
     .bind(newId("bind"), row.household_id, device.id, now)
     .run();
@@ -567,9 +611,15 @@ function parseJson(bytes) {
 async function nextCommand(env, device) {
   if (device.role !== "child") return json({ error: "child_only" }, 403);
   if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const cutoff = nowMs() - COMMAND_TTL_MS;
+  // Expire stale, unacknowledged actions before selecting the next one. This prevents an old
+  // location/photo/guard request from unexpectedly running after a child reconnects much later.
+  await env.DB.prepare(
+    "UPDATE commands SET acked_at = ?, status = 'expired' WHERE device_id = ? AND acked_at IS NULL AND created_at < ?",
+  ).bind(nowMs(), device.id, cutoff).run();
   const row = await env.DB.prepare(
-    "SELECT id, type, payload FROM commands WHERE device_id = ? AND acked_at IS NULL ORDER BY created_at LIMIT 1",
-  ).bind(device.id).first();
+    "SELECT id, type, payload FROM commands WHERE device_id = ? AND acked_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1",
+  ).bind(device.id, cutoff).first();
   if (!row) return new Response(null, { status: 204 });
   await env.DB.prepare("UPDATE commands SET attempts = attempts + 1 WHERE id = ?").bind(row.id).run();
   const command = { id: row.id, type: row.type };
@@ -650,8 +700,6 @@ async function deleteDevice(request, env, device, bodyBytes) {
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
   if (!target.revoked_at) await unbindDevice(env, device.household_id, target, device.id);
 
-  await deletePhotoObjects(env, target.household_id, target.id);
-
   const stmts = [
     env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM device_status WHERE device_id = ?").bind(target.id),
@@ -660,6 +708,7 @@ async function deleteDevice(request, env, device, bodyBytes) {
     env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(target.id),
+    env.DB.prepare("DELETE FROM protection_events WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
     env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
@@ -669,15 +718,6 @@ async function deleteDevice(request, env, device, bodyBytes) {
   await env.DB.batch(stmts);
   await audit(env, device.household_id, device.id, "device_deleted", target.id, null);
   return json({ deleted: true, device_id: target.id }, 200);
-}
-
-/** Photos are rows in D1, so removing them is one statement per owner. */
-async function deletePhotoObjects(env, householdId, deviceId) {
-  if (deviceId) {
-    await env.DB.prepare("DELETE FROM photos WHERE household_id = ? AND device_id = ?").bind(householdId, deviceId).run();
-  } else {
-    await env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId).run();
-  }
 }
 
 async function queueCommand(env, device, bodyBytes) {
@@ -1099,7 +1139,7 @@ async function deleteAccount(env, device) {
     "DELETE FROM locations WHERE device_id = ?",
     "DELETE FROM safe_zones WHERE device_id = ?",
     "DELETE FROM commands WHERE device_id = ?",
-    "DELETE FROM photos WHERE device_id = ?",
+    "DELETE FROM protection_events WHERE device_id = ?",
     "DELETE FROM nonces WHERE device_id = ?",
     "DELETE FROM rate_limits WHERE device_id = ?",
   ];
@@ -1108,6 +1148,7 @@ async function deleteAccount(env, device) {
   }
   // Profile pictures belong to the household, not to the device that uploaded them: a child's
   // picture was set by the parent, so deleting devices one by one would never reach it.
+  stmts.push(env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
@@ -1116,7 +1157,6 @@ async function deleteAccount(env, device) {
   // Account deletion erases its audit history too; no household/device identifiers remain.
   stmts.push(env.DB.prepare("DELETE FROM audit_log WHERE household_id = ?").bind(householdId));
   stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
-  await deletePhotoObjects(env, householdId);
   await env.DB.batch(stmts);
   return json({ deleted: true, devices: ids.length }, 200);
 }
@@ -1180,6 +1220,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_DAYS = {
   locations: 30,
   events: 90,
+  protection_events: 90,
   photos: 7,
   commands: 30,
 };
@@ -1221,6 +1262,10 @@ async function runRetention(env) {
   const results = [];
   results.push(["locations", await purge(env, "locations", "id", "ts", now - RETENTION_DAYS.locations * DAY_MS)]);
   results.push(["events", await purge(env, "events", "id", "ts", now - RETENTION_DAYS.events * DAY_MS)]);
+  results.push([
+    "protection_events",
+    await purge(env, "protection_events", "id", "ts", now - RETENTION_DAYS.protection_events * DAY_MS),
+  ]);
   results.push([
     "commands",
     await purge(env, "commands", "id", "acked_at", now - RETENTION_DAYS.commands * DAY_MS, "AND acked_at IS NOT NULL"),
