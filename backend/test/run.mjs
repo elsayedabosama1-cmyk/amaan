@@ -1392,5 +1392,65 @@ function jpegBytes(n, seed = 1) {
   check("apps: a package from the list can be blocked", block.status === 201, JSON.stringify(block.body));
 }
 
+// ------------------- 33. deletion reaches every table, discovered from the schema itself
+// The lists in deleteDevice/deleteAccount are hand-written, and every table added since they were
+// written was missed once (device_apps, command_states, protection_events, relink_requests). So the
+// test does not trust a list: it asks SQLite which tables carry a device_id or a household_id and
+// requires every one of them to be empty afterwards.
+{
+  const allTables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
+  const tablesWith = (col) => allTables.filter((t) => db.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === col));
+
+  const deviceTables = tablesWith("device_id");
+  const householdTables = tablesWith("household_id");
+  check("deletion: the schema exposes tables to check", deviceTables.length >= 12 && householdTables.length >= 8,
+    JSON.stringify({ deviceTables, householdTables }));
+
+  // --- deleting one device
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحذف الشامل", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  await call(kid, "POST", "/v1/event", { type: "status", battery: 30, ts: Date.now() });
+  await call(kid, "POST", "/v1/apps", { apps: [{ package: "com.del.one", label: "واحد" }] });
+  const blockCmd = await sendCommand(hh.parent, { device_id: kid.id, type: "block", payload: { package: "com.del.one" } });
+  await call(kid, "POST", "/v1/command/state", { id: blockCmd.body.id, state: "active" });
+  await call(hh.parent, "GET", "/v1/protection");
+  const before = deviceTables.map((t) => db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE device_id = ?`).get(kid.id).n)
+    .reduce((a, b) => a + b, 0);
+  check("deletion: the device has rows to erase before the delete", before > 5, String(before));
+
+  const del = await call(hh.parent, "DELETE", "/v1/device", { device_id: kid.id });
+  check("deletion: the device delete succeeds", del.status === 200, JSON.stringify(del.body));
+  const leftOnDevice = deviceTables
+    .map((t) => ({ table: t, rows: db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE device_id = ?`).get(kid.id).n }))
+    .filter((x) => x.rows > 0);
+  check("deletion: no row survives in any table that carries a device_id", leftOnDevice.length === 0, JSON.stringify(leftOnDevice));
+
+  // --- deleting the whole account
+  const hh2 = await household();
+  const kid2 = await device();
+  await call(kid2, "POST", "/v1/register", { role: "child", name: "طفل الحساب", pubkey: kid2.pubkey });
+  await call(kid2, "POST", "/v1/pair/claim", { code: hh2.code });
+  await call(kid2, "POST", "/v1/event", { type: "location", lat: 30, lon: 31, ts: Date.now() });
+  await call(kid2, "POST", "/v1/apps", { apps: [{ package: "com.del.two", label: "اتنين" }] });
+  const block2 = await sendCommand(hh2.parent, { device_id: kid2.id, type: "block", payload: { package: "com.del.two" } });
+  await call(kid2, "POST", "/v1/command/state", { id: block2.body.id, state: "active" });
+  await call(hh2.parent, "GET", "/v1/protection");
+  const hhId = hh2.householdId;
+  const ids = [hh2.parent.id, kid2.id];
+
+  const gone = await call(hh2.parent, "DELETE", "/v1/account", {});
+  check("deletion: the account delete succeeds", gone.status === 200, JSON.stringify(gone.body));
+  const leftByHousehold = householdTables
+    .map((t) => ({ table: t, rows: db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE household_id = ?`).get(hhId).n }))
+    .filter((x) => x.rows > 0);
+  check("deletion: no row survives in any table that carries this household_id", leftByHousehold.length === 0, JSON.stringify(leftByHousehold));
+  const leftByDevice = deviceTables
+    .map((t) => ({ table: t, rows: ids.reduce((sum, id) => sum + db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE device_id = ?`).get(id).n, 0) }))
+    .filter((x) => x.rows > 0);
+  check("deletion: no row survives for either device of the deleted household", leftByDevice.length === 0, JSON.stringify(leftByDevice));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
