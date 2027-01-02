@@ -43,6 +43,7 @@ class ParentRepository private constructor(private val app: Context) {
     private var lastHouseholdTry = 0L
     private var lastChildrenTry = 0L
     private var lastStorageTry = 0L
+    private var lastProtectionTry = 0L
 
     init {
         val cached = loadCachedEvents()
@@ -335,7 +336,15 @@ class ParentRepository private constructor(private val app: Context) {
      */
     suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            runCatching { api.revoke(store.deviceId) }
+            // Never erase the local identity unless the relay confirms the matching server-side
+            // operation. A swallowed 400/403 used to strand an active server identity while this
+            // phone silently generated a different one.
+            val revoked = api.revoke(store.deviceId)
+            if (!revoked.ok) {
+                return@withContext fail(
+                    "الخادم لم يؤكد إلغاء الجهاز (${revoked.message()}). التسجيل المحلي لم يتغير."
+                )
+            }
             stopSync()
             store.wipeRegistration()
             PhotoStore.clear(app)
@@ -383,6 +392,12 @@ class ParentRepository private constructor(private val app: Context) {
             if (now - lastStorageTry > 300_000L) {
                 lastStorageTry = now
                 refreshStorage()
+            }
+            // Protection is calculated by the relay from its own last-seen records. Refresh it
+            // independently of the event feed so a silent device can still move to paused/stopped.
+            if (now - lastProtectionTry > 60_000L) {
+                lastProtectionTry = now
+                refreshProtection()
             }
 
             val array = res.json?.optJSONArray("events") ?: return@withLock
@@ -640,6 +655,40 @@ class ParentRepository private constructor(private val app: Context) {
                 fail("رفع الصورة فشل: ${e.message}")
             }
         }
+
+    /** GET /v1/protection: the relay, not this phone, decides protected/paused/stopped. */
+    suspend fun refreshProtection(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!store.registered || store.baseUrl.isBlank()) {
+            return@withContext Result.success(Unit)
+        }
+        try {
+            val res = api.protection()
+            if (!res.ok) return@withContext fail("قراءة حالة الحماية فشلت: ${res.message()}")
+            val protection = ProtectionLogic.parse(res.json, System.currentTimeMillis())
+            if (!store.protectionAlertsInitialized) {
+                // Establish a baseline on first sync; old transitions must not wake the parent.
+                store.lastProtectionAlertAt = protection.alerts.maxOfOrNull { it.ts } ?: 0L
+                store.protectionAlertsInitialized = true
+            } else {
+                val freshAlerts = ProtectionLogic.newAlerts(protection.alerts, store.lastProtectionAlertAt)
+                for (alert in freshAlerts) {
+                    val childName = protection.forDevice(alert.deviceId)?.name
+                        ?: ChildViews.shortName(alert.deviceId)
+                    val title = ProtectionLogic.alertTitle(alert) ?: continue
+                    val body = ProtectionLogic.alertText(alert, childName) ?: continue
+                    Notifier.alert(app, title, body, alert.id.hashCode())
+                }
+                store.lastProtectionAlertAt = maxOf(
+                    store.lastProtectionAlertAt,
+                    protection.alerts.maxOfOrNull { it.ts } ?: 0L
+                )
+            }
+            _state.value = _state.value.copy(protection = protection)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة حالة الحماية فشلت: ${e.message}")
+        }
+    }
 
     /** GET /v1/storage: how much this household is using on the relay. */
     suspend fun refreshStorage(): Result<Unit> = withContext(Dispatchers.IO) {

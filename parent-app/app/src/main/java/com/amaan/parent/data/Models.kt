@@ -2,6 +2,13 @@ package com.amaan.parent.data
 
 import org.json.JSONObject
 
+/** The relay stores event timestamps in milliseconds; the local cursor is kept in seconds. */
+fun relaySinceMillis(cursor: Long): Long = when {
+    cursor <= 0L -> 0L
+    cursor < 1_000_000_000_000L -> cursor * 1000L
+    else -> cursor
+}
+
 /** One event exactly as the relay returns it from GET /v1/events. */
 data class AmEvent(
     val id: String,

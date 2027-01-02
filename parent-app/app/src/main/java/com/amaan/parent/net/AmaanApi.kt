@@ -100,7 +100,10 @@ class AmaanApi(private val store: Store) {
 
     fun pairStart(): Res = call("POST", "/v1/pair/code", "{}".toByteArray())
 
-    fun events(since: Long): Res = call("GET", "/v1/events?since=$since")
+    fun events(since: Long): Res {
+        val relayCursor = com.amaan.parent.data.relaySinceMillis(since)
+        return call("GET", "/v1/events?since=$relayCursor")
+    }
 
     /** Present once the relay exposes it; a 404 just means we fall back to the first event. */
     fun household(): Res = call("GET", "/v1/household")
@@ -118,6 +121,9 @@ class AmaanApi(private val store: Store) {
         val body = JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8)
         return call("POST", "/v1/device/revoke", body)
     }
+
+    /** Server-authoritative protection state and state-transition history for the household. */
+    fun protection(): Res = call("GET", "/v1/protection")
 
     /** The paired child as the relay sees it: battery, locked screen, last seen. */
     fun children(): Res = call("GET", "/v1/children")
