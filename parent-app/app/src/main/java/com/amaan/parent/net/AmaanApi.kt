@@ -119,6 +119,9 @@ class AmaanApi(private val store: Store) {
         return call("POST", "/v1/device/revoke", body)
     }
 
+    /** Server-authoritative protection state and state-transition history for the household. */
+    fun protection(): Res = call("GET", "/v1/protection")
+
     /** The paired child as the relay sees it: battery, locked screen, last seen. */
     fun children(): Res = call("GET", "/v1/children")
 
