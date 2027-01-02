@@ -1389,6 +1389,13 @@ async function revokeCompat(env, device, bodyBytes) {
   if (target.id !== device.id && (!device.household_id || target.household_id !== device.household_id)) {
     return oldError(403, "not_same_household");
   }
+  // Same household is not enough: only a parent may revoke a device other than itself, and only a
+  // child device. Without this a paired child could revoke the parent's device, and the parent's
+  // device id cannot register again (its key is already stored), so the whole household would be
+  // locked out of the relay by the monitored phone.
+  if (target.id !== device.id && (device.role !== "parent" || target.role !== "child")) {
+    return oldError(403, "not_allowed");
+  }
   const now = nowMs();
   await env.DB.batch([
     env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, targetId),

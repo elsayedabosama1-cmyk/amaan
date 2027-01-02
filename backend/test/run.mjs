@@ -1166,5 +1166,39 @@ function jpegBytes(n, seed = 1) {
   check("account: no device row is left", one("SELECT COUNT(*) AS n FROM devices WHERE household_id = ?", hhId) === 0, "device row left");
 }
 
+// ------------------------------------------- 29. who is allowed to revoke a device
+// Same household is not the same as permission: the monitored phone holds a valid key of its own,
+// and it must not be able to take the parent's device (and with it the whole household) offline.
+{
+  const hh = await household();
+  const kid = await device();
+  const sibling = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  await call(sibling, "POST", "/v1/register", { role: "child", name: "طفل ٢", pubkey: sibling.pubkey });
+  const secondCode = (await call(hh.parent, "POST", "/v1/pair/code", {})).body.code;
+  await call(sibling, "POST", "/v1/pair/claim", { code: secondCode });
+
+  const attack = await call(kid, "POST", "/v1/revoke", { device_id: hh.parent.id });
+  const parentRow = db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(hh.parent.id);
+  check("revoke: a child cannot revoke the parent device",
+    attack.status === 403 && !parentRow.revoked_at,
+    `${attack.status} ${JSON.stringify(attack.body)} revoked=${parentRow.revoked_at}`);
+  const stillWorks = await call(hh.parent, "GET", "/v1/children");
+  check("revoke: the parent keeps working after a refused revoke", stillWorks.status === 200, String(stillWorks.status));
+
+  const onSibling = await call(kid, "POST", "/v1/revoke", { device_id: sibling.id });
+  check("revoke: a child cannot revoke another child",
+    onSibling.status === 403, `${onSibling.status} ${JSON.stringify(onSibling.body)}`);
+
+  const byParent = await call(hh.parent, "POST", "/v1/revoke", { device_id: sibling.id });
+  check("revoke: a parent still revokes its own child",
+    byParent.status === 200 && byParent.body.revoked === sibling.id, JSON.stringify(byParent.body));
+
+  const self = await call(hh.parent, "POST", "/v1/revoke", {});
+  check("revoke: a device still revokes itself, which the reset path needs",
+    self.status === 200 && self.body.revoked === hh.parent.id, JSON.stringify(self.body));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
