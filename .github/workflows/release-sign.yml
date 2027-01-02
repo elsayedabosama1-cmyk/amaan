@@ -109,7 +109,11 @@ jobs:
           APK=$(ls child-app/app/build/outputs/apk/release/*.apk | head -1)
           echo "apk: $APK"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/child-certs.txt
-          grep -q "$CHILD_CERT_SHA256" /tmp/child-certs.txt || {
+          # apksigner prints lowercase hex without colons; SIGNING.md uses uppercase with colons.
+          want=$(echo "$CHILD_CERT_SHA256" | tr 'A-F' 'a-f' | tr -d ':')
+          got=$(grep -o 'SHA-256 digest: [0-9a-fA-F]*' /tmp/child-certs.txt | awk '{print $3}' | tr 'A-F' 'a-f')
+          echo "want=$want got=$got"
+          [ "$got" = "$want" ] || {
             echo "::error::the child APK is not signed with the project certificate ($CHILD_CERT_SHA256)"
             exit 1
           }
@@ -130,7 +134,10 @@ jobs:
           APK=$(ls parent-app/app/build/outputs/apk/release/*.apk | head -1)
           echo "apk: $APK"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/parent-certs.txt
-          grep -q "$PARENT_CERT_SHA256" /tmp/parent-certs.txt || {
+          want=$(echo "$PARENT_CERT_SHA256" | tr 'A-F' 'a-f' | tr -d ':')
+          got=$(grep -o 'SHA-256 digest: [0-9a-fA-F]*' /tmp/parent-certs.txt | awk '{print $3}' | tr 'A-F' 'a-f')
+          echo "want=$want got=$got"
+          [ "$got" = "$want" ] || {
             echo "::error::the parent APK is not signed with the project certificate ($PARENT_CERT_SHA256)"
             exit 1
           }
