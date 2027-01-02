@@ -84,7 +84,13 @@ CREATE TABLE IF NOT EXISTS commands (
   created_at INTEGER NOT NULL,
   acked_at INTEGER,
   status TEXT,                     -- 'executed' or 'failed' once acked
-  attempts INTEGER NOT NULL DEFAULT 0
+  attempts INTEGER NOT NULL DEFAULT 0,
+  -- The parent's signature over this command, carried through unchanged for the child to check:
+  -- one client id per command, this relay's host as the audience, and the moment it stops being valid.
+  client_id TEXT,
+  exp INTEGER,
+  aud TEXT,
+  sig TEXT
 );
 
 CREATE TABLE IF NOT EXISTS photos (
@@ -185,7 +191,8 @@ CREATE TABLE IF NOT EXISTS command_states (
   state TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  applied_at INTEGER                -- when the child reported the block really took effect
 );
 CREATE INDEX IF NOT EXISTS idx_command_states_device ON command_states (device_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_command_states_household ON command_states (household_id, created_at);
