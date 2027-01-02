@@ -665,6 +665,24 @@ class ParentRepository private constructor(private val app: Context) {
             val res = api.protection()
             if (!res.ok) return@withContext fail("قراءة حالة الحماية فشلت: ${res.message()}")
             val protection = ProtectionLogic.parse(res.json, System.currentTimeMillis())
+            if (!store.protectionAlertsInitialized) {
+                // Establish a baseline on first sync; old transitions must not wake the parent.
+                store.lastProtectionAlertAt = protection.alerts.maxOfOrNull { it.ts } ?: 0L
+                store.protectionAlertsInitialized = true
+            } else {
+                val freshAlerts = ProtectionLogic.newAlerts(protection.alerts, store.lastProtectionAlertAt)
+                for (alert in freshAlerts) {
+                    val childName = protection.forDevice(alert.deviceId)?.name
+                        ?: ChildViews.shortName(alert.deviceId)
+                    val title = ProtectionLogic.alertTitle(alert) ?: continue
+                    val body = ProtectionLogic.alertText(alert, childName) ?: continue
+                    Notifier.alert(app, title, body, alert.id.hashCode())
+                }
+                store.lastProtectionAlertAt = maxOf(
+                    store.lastProtectionAlertAt,
+                    protection.alerts.maxOfOrNull { it.ts } ?: 0L
+                )
+            }
             _state.value = _state.value.copy(protection = protection)
             Result.success(Unit)
         } catch (e: Exception) {
