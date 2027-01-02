@@ -77,6 +77,17 @@ async function call(dev, method, path, body, opts = {}) {
   return { status: res.status, body: parsed };
 }
 
+/** A command exactly as the parent's phone sends it: signed, fresh client id, short expiry. */
+async function sendCommand(dev, body) {
+  const signed = Object.assign({}, body, {
+    client_id: crypto.randomUUID(),
+    exp: Date.now() + 5 * 60 * 1000,
+    aud: "relay.test",
+    sig: b64u(crypto.getRandomValues(new Uint8Array(64))),
+  });
+  return call(dev, "POST", "/v1/command", signed);
+}
+
 let pass = 0, fail = 0;
 function check(name, cond, extra = "") {
   if (cond) { pass++; console.log("  ok  ", name); }
@@ -116,7 +127,7 @@ r = await call(child, "POST", "/v1/pair/claim", { code });
 check("code cannot be used twice", r.status === 409 && r.body.error === "code_used", JSON.stringify(r.body));
 
 // 4. commands
-r = await call(parent, "POST", "/v1/command", { device_id: child.id, type: "photo_back" });
+r = await sendCommand(parent, { device_id: child.id, type: "photo_back" });
 check("parent queues a command", r.status === 201, JSON.stringify(r.body));
 const cmdId = r.body.id;
 r = await call(child, "GET", "/v1/command/next");
@@ -171,7 +182,7 @@ r = await call(stranger, "GET", "/v1/children");
 check("other household sees no children", r.status === 200 && r.body.children.length === 0, JSON.stringify(r.body));
 r = await call(stranger, "GET", `/v1/photo?id=${photoId}`);
 check("other household cannot read the photo", r.status === 403, String(r.status));
-r = await call(stranger, "POST", "/v1/command", { device_id: child.id, type: "location" });
+r = await sendCommand(stranger, { device_id: child.id, type: "location" });
 check("other household cannot command the child", r.status === 403, JSON.stringify(r.body));
 
 // 8. account deletion
@@ -303,7 +314,7 @@ const kidsInHh3 = rowsOf("SELECT id FROM devices WHERE household_id = ? AND role
 check("pairing: two children racing, one child lands in the household", race.filter((x) => x.status === 200).length === 1 && kidsInHh3.length === 1, JSON.stringify(race.map((x) => [x.status, x.body && x.body.error])));
 
 // ---------------------------------------------------------------- 11. concurrent acks change the row once
-const cmd = await call(hh2.parent, "POST", "/v1/command", { device_id: child2.id, type: "photo_back" });
+const cmd = await sendCommand(hh2.parent, { device_id: child2.id, type: "photo_back" });
 const cmdId2 = cmd.body.id;
 await call(child2, "GET", "/v1/command/next");
 const acks = await Promise.all([
@@ -314,7 +325,7 @@ const changed = acks.reduce((n, x) => n + (x.body && x.body.changed ? x.body.cha
 check("ack: two simultaneous acks change the row exactly once", changed === 1, String(changed));
 
 // ---------------------------------------------------------------- 12. access control matrix
-r = await call(revChild, "POST", "/v1/command", { device_id: revChild.id, type: "location" });
+r = await sendCommand(revChild, { device_id: revChild.id, type: "location" });
 check("acl: child cannot queue commands", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
 r = await call(revChild, "GET", "/v1/children");
 check("acl: child cannot list children", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
@@ -412,7 +423,7 @@ check("photos: a child device cannot fetch photos", childFetch.status === 403, S
   const kid = await device();
   await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحذف", pubkey: kid.pubkey });
   await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
-  await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "photo_back" });
+  await sendCommand(hh.parent, { device_id: kid.id, type: "photo_back" });
   await call(kid, "GET", "/v1/command/next");
   await call(kid, "POST", "/v1/event", { type: "status", battery: 42, locked: false, ts: Date.now() });
   await call(kid, "POST", "/v1/event", { type: "location", lat: 30.1, lon: 31.2, accuracy: 5, ts: Date.now() });
@@ -477,7 +488,7 @@ check("photos: a child device cannot fetch photos", childFetch.status === 403, S
   check("revoke: another household's child cannot be revoked", r.status === 403 && r.body.error === "not_your_device", JSON.stringify(r.body));
   r = await call(revChild, "POST", "/v1/device/revoke", { device_id: revChild.id });
   check("revoke: a child cannot revoke anything", r.status === 403 && r.body.error === "parent_only", JSON.stringify(r.body));
-  r = await call(hh2.parent, "POST", "/v1/command", { device_id: child2.id, type: "photo_back" });
+  r = await sendCommand(hh2.parent, { device_id: child2.id, type: "photo_back" });
   check("revoke: a revoked device cannot be given new commands", r.status === 409 && r.body.error === "device_revoked", JSON.stringify(r.body));
 }
 
@@ -977,7 +988,7 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
     JSON.stringify(statuses.map((e) => e.device_id)).slice(0, 200),
   );
 
-  const cmd = await call(parent, "POST", "/v1/command", { device_id: kidB.id, type: "status" });
+  const cmd = await sendCommand(parent, { device_id: kidB.id, type: "status" });
   check("two children: a command names one child", cmd.status === 201, JSON.stringify(cmd.body));
   const nextA = await call(kidA, "GET", "/v1/command/next");
   const nextB = await call(kidB, "GET", "/v1/command/next");
@@ -1120,7 +1131,7 @@ function jpegBytes(n, seed = 1) {
   await call(kid, "POST", "/v1/event", { type: "status", battery: 44, locked: false, ts: Date.now() });
   await call(kid, "POST", "/v1/event", { type: "location", lat: 30.1, lon: 31.2, accuracy: 5, ts: Date.now() });
   await putPhoto(kid, jpegBytes(2048, 41));
-  await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "lock" });
+  await sendCommand(hh.parent, { device_id: kid.id, type: "lock" });
   await putAvatar(hh.parent, jpegBytes(2048, 42), kid.id);
   await putAvatar(hh.parent, jpegBytes(2048, 43));
   await call(hh.parent, "GET", "/v1/protection");
@@ -1138,7 +1149,7 @@ function jpegBytes(n, seed = 1) {
   // Isolate the expiry assertion from earlier pending commands in this same household.
   db.prepare("UPDATE commands SET acked_at = ?, status = 'executed' WHERE device_id = ? AND acked_at IS NULL")
     .run(Date.now(), kid.id);
-  const stale = await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "location" });
+  const stale = await sendCommand(hh.parent, { device_id: kid.id, type: "location" });
   db.prepare("UPDATE commands SET created_at = ? WHERE id = ?").run(Date.now() - 25 * 60 * 60 * 1000, stale.body.id);
   const staleNext = await call(kid, "GET", "/v1/command/next");
   const staleRow = db.prepare("SELECT status, acked_at FROM commands WHERE id = ?").get(stale.body.id);
@@ -1228,6 +1239,97 @@ function jpegBytes(n, seed = 1) {
   check("schema: a block command and a relink request can be written",
     db.prepare("SELECT state FROM command_states WHERE command_id = ?").get("c-apps").state === "pending" &&
     db.prepare("SELECT code FROM relink_requests WHERE id = ?").get("r-apps").code === "ABCD2345");
+}
+
+// ------------------------- 31. the block-command pipeline: signed command -> state -> read back
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل الحجب", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+
+  const unsigned = await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "block", payload: { package: "com.x" } });
+  check("commands: an unsigned command is refused",
+    unsigned.status === 400 && unsigned.body.error === "unsigned_command", JSON.stringify(unsigned.body));
+
+  const wrongAud = await call(hh.parent, "POST", "/v1/command", {
+    device_id: kid.id, type: "block", payload: { package: "com.x" },
+    client_id: crypto.randomUUID(), exp: Date.now() + 60000, aud: "other.host", sig: "x",
+  });
+  check("commands: a command signed for another relay is refused",
+    wrongAud.status === 400 && wrongAud.body.error === "wrong_audience", JSON.stringify(wrongAud.body));
+
+  const tooLong = await call(hh.parent, "POST", "/v1/command", {
+    device_id: kid.id, type: "block", payload: { package: "com.x" },
+    client_id: crypto.randomUUID(), exp: Date.now() + 60 * 60 * 1000, aud: "relay.test", sig: "x",
+  });
+  check("commands: a signature that outlives the window is refused",
+    tooLong.status === 400 && tooLong.body.error === "ttl_too_long", JSON.stringify(tooLong.body));
+
+  const expired = await call(hh.parent, "POST", "/v1/command", {
+    device_id: kid.id, type: "block", payload: { package: "com.x" },
+    client_id: crypto.randomUUID(), exp: Date.now() - 1000, aud: "relay.test", sig: "x",
+  });
+  check("commands: an expired signature is refused",
+    expired.status === 409 && expired.body.error === "expired_command", JSON.stringify(expired.body));
+
+  const clientId = crypto.randomUUID();
+  const first = await call(hh.parent, "POST", "/v1/command", {
+    device_id: kid.id, type: "block", payload: { package: "com.example.game", label: "لعبة", until: Date.now() + 3600000 },
+    client_id: clientId, exp: Date.now() + 60000, aud: "relay.test", sig: b64u(crypto.getRandomValues(new Uint8Array(64))),
+  });
+  check("commands: a signed block is queued", first.status === 201 && !!first.body.id, JSON.stringify(first.body));
+  const again = await call(hh.parent, "POST", "/v1/command", {
+    device_id: kid.id, type: "block", payload: { package: "com.example.game" },
+    client_id: clientId, exp: Date.now() + 60000, aud: "relay.test", sig: "x",
+  });
+  check("commands: the same client id twice is a duplicate, not a second command",
+    again.status === 409 && again.body.error === "duplicate_command" && again.body.id === first.body.id,
+    JSON.stringify(again.body));
+
+  const pending = db.prepare("SELECT state, package, label FROM command_states WHERE command_id = ?").get(first.body.id);
+  check("commands: a block starts as pending with the package it names",
+    !!pending && pending.state === "pending" && pending.package === "com.example.game", JSON.stringify(pending));
+
+  const listed = await call(hh.parent, "GET", `/v1/commands?device_id=${kid.id}`);
+  check("commands: the parent reads the block back",
+    listed.status === 200 && listed.body.commands.length === 1 && listed.body.commands[0].id === first.body.id &&
+      listed.body.commands[0].state === "pending" && listed.body.commands[0].package === "com.example.game",
+    JSON.stringify(listed.body));
+
+  const badState = await call(kid, "POST", "/v1/command/state", { id: first.body.id, state: "exploded" });
+  check("commands: an unknown state is refused", badState.status === 400 && badState.body.error === "bad_state", JSON.stringify(badState.body));
+
+  const otherChild = await device();
+  await call(otherChild, "POST", "/v1/register", { role: "child", name: "طفل تاني", pubkey: otherChild.pubkey });
+  const siblingCode = (await call(hh.parent, "POST", "/v1/pair/code", {})).body.code;
+  await call(otherChild, "POST", "/v1/pair/claim", { code: siblingCode });
+  const foreign = await call(otherChild, "POST", "/v1/command/state", { id: first.body.id, state: "active" });
+  check("commands: another device cannot move this command", foreign.status === 200 && foreign.body.changed === 0, JSON.stringify(foreign.body));
+
+  const active = await call(kid, "POST", "/v1/command/state", { id: first.body.id, state: "active", reason: "حجب فعلي" });
+  check("commands: the child moves its own command to active", active.status === 200 && active.body.changed === 1, JSON.stringify(active.body));
+  const applied = db.prepare("SELECT state, applied_at, reason FROM command_states WHERE command_id = ?").get(first.body.id);
+  check("commands: active stamps applied_at once", applied.state === "active" && applied.applied_at > 0 && applied.reason === "حجب فعلي", JSON.stringify(applied));
+
+  const onlyActive = await call(hh.parent, "GET", `/v1/commands?device_id=${kid.id}&state=active`);
+  check("commands: the state filter works",
+    onlyActive.status === 200 && onlyActive.body.commands.length === 1 && onlyActive.body.commands[0].applied_at > 0,
+    JSON.stringify(onlyActive.body));
+
+  const stranger = await device();
+  await call(stranger, "POST", "/v1/register", { role: "parent", name: "غريب", pubkey: stranger.pubkey });
+  const peek = await call(stranger, "GET", `/v1/commands?device_id=${kid.id}`);
+  check("commands: another household cannot read them", peek.status === 403 && peek.body.error === "not_your_device", JSON.stringify(peek.body));
+
+  // The app list is written by /v1/apps in the next stage; the guard is checked directly here.
+  db.prepare("INSERT INTO device_apps (device_id, household_id, package, label, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run(kid.id, hh.householdId, "com.allowed.one", "مسموح", Date.now());
+  const unknownPkg = await sendCommand(hh.parent, { device_id: kid.id, type: "block", payload: { package: "com.not.listed" } });
+  check("commands: a block for a package this phone never listed is refused",
+    unknownPkg.status === 409 && unknownPkg.body.error === "unknown_package", JSON.stringify(unknownPkg.body));
+  const knownPkg = await sendCommand(hh.parent, { device_id: kid.id, type: "block", payload: { package: "com.allowed.one" } });
+  check("commands: a listed package is accepted", knownPkg.status === 201, JSON.stringify(knownPkg.body));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
