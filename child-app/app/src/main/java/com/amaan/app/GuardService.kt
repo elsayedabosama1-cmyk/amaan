@@ -92,7 +92,7 @@ class GuardService : LifecycleService() {
         val settings = Settings(this)
         val name = settings.childName
         val notif = NotificationCompat.Builder(this, "amaan_guard")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(R.drawable.ic_stat_amaan)
             .setContentTitle("أمان شغال")
             .setContentText("$name عارفة إن الجهاز ده متابَع من والدها")
             .setOngoing(true)
