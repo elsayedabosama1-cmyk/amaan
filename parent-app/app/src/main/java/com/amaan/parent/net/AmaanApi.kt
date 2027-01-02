@@ -100,7 +100,10 @@ class AmaanApi(private val store: Store) {
 
     fun pairStart(): Res = call("POST", "/v1/pair/code", "{}".toByteArray())
 
-    fun events(since: Long): Res = call("GET", "/v1/events?since=$since")
+    fun events(since: Long): Res {
+        val relayCursor = com.amaan.parent.data.relaySinceMillis(since)
+        return call("GET", "/v1/events?since=$relayCursor")
+    }
 
     /** Present once the relay exposes it; a 404 just means we fall back to the first event. */
     fun household(): Res = call("GET", "/v1/household")
