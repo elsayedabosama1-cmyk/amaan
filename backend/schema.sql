@@ -160,6 +160,53 @@ CREATE TABLE IF NOT EXISTS protection_events (
 
 CREATE INDEX IF NOT EXISTS idx_protection_device ON protection_events (device_id, ts);
 
+-- The child's installed-app list (opt-in), the state of each block command as the phone reported
+-- it, and the approved re-pairing of a replacement phone. Created for existing databases by
+-- migrations/0004-apps-states-relink.sql; the deployed Worker writes all three.
+CREATE TABLE IF NOT EXISTS device_apps (
+  device_id TEXT NOT NULL,
+  household_id TEXT NOT NULL,
+  package TEXT NOT NULL,
+  label TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, package)
+);
+CREATE INDEX IF NOT EXISTS idx_device_apps_household ON device_apps (household_id);
+
+CREATE TABLE IF NOT EXISTS command_states (
+  command_id TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  issued_by TEXT,
+  type TEXT NOT NULL,
+  package TEXT,
+  label TEXT,
+  until INTEGER,
+  state TEXT NOT NULL DEFAULT 'pending',
+  reason TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_command_states_device ON command_states (device_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_command_states_household ON command_states (household_id, created_at);
+
+CREATE TABLE IF NOT EXISTS relink_requests (
+  id TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  old_device_id TEXT NOT NULL,
+  new_device_id TEXT,
+  requested_by TEXT,
+  code TEXT,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  same_key INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  claimed_at INTEGER,
+  decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_relink_household ON relink_requests (household_id, old_device_id, status);
+CREATE INDEX IF NOT EXISTS idx_relink_code ON relink_requests (code, status);
+
 -- Profile pictures (the parent's own, and one per child). Separate from photos on purpose: an
 -- avatar is not a live capture, it does not count against the photo quota, and the retention sweep
 -- never touches it. One row per device, so replacing an avatar frees the old bytes immediately.
