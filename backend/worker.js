@@ -822,6 +822,86 @@ async function revokeDevice(request, env, device, bodyBytes) {
 }
 
 /**
+ * The one place that knows what deleting a device erases. Both delete paths go through it, so a
+ * table added later is covered in both by being listed here once.
+ *
+ * mode "device"    one device's rows, and the relink rows that name it. The household, its other
+ *                  devices and their data stay.
+ * mode "household" every device of the household plus the rows that belong to the household itself:
+ *                  pictures the parent set for the child, pair codes, relink rows, the audit trail.
+ *                  Nothing of this household survives.
+ *
+ * Household mode deletes by household instead of looping over devices, so the statement count does
+ * not grow with the number of children and stays well inside the per-invocation limit.
+ */
+const DEVICE_SCOPED_TABLES = [
+  "device_keys",
+  "device_bindings",
+  "locations",
+  "device_status",
+  "safe_zones",
+  "events",
+  "commands",
+  "photos",
+  "nonces",
+  "rate_limits",
+  "protection_events",
+  "device_apps",
+  "command_states",
+  "avatars",
+];
+
+// The subset of the tables above that also carries household_id.
+const HOUSEHOLD_SCOPED_TABLES = [
+  "device_bindings",
+  "locations",
+  "device_status",
+  "safe_zones",
+  "events",
+  "commands",
+  "photos",
+  "protection_events",
+  "device_apps",
+  "command_states",
+  "avatars",
+];
+
+function purgeDevice(env, device, mode) {
+  const stmts = [];
+  if (mode === "household") {
+    const householdId = device.household_id;
+    const devicesOfHousehold = "(SELECT id FROM devices WHERE household_id = ?)";
+    for (const table of DEVICE_SCOPED_TABLES) {
+      stmts.push(
+        env.DB.prepare(`DELETE FROM ${table} WHERE device_id IN ${devicesOfHousehold}`).bind(householdId),
+      );
+    }
+    // Deleting by household as well catches the rows the device scan cannot see: a row whose
+    // device_id is empty or names a device already removed.
+    for (const table of HOUSEHOLD_SCOPED_TABLES) {
+      stmts.push(env.DB.prepare(`DELETE FROM ${table} WHERE household_id = ?`).bind(householdId));
+    }
+    // Rows that belong to the household and name no device at all.
+    stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
+    stmts.push(env.DB.prepare("DELETE FROM relink_requests WHERE household_id = ?").bind(householdId));
+    stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
+    stmts.push(env.DB.prepare("DELETE FROM audit_log WHERE household_id = ?").bind(householdId));
+    stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
+    return stmts;
+  }
+  for (const table of DEVICE_SCOPED_TABLES) {
+    stmts.push(env.DB.prepare(`DELETE FROM ${table} WHERE device_id = ?`).bind(device.id));
+  }
+  // A relink row names two devices and dies with either of them.
+  stmts.push(
+    env.DB.prepare("DELETE FROM relink_requests WHERE old_device_id = ? OR new_device_id = ?")
+      .bind(device.id, device.id),
+  );
+  stmts.push(env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(device.id));
+  return stmts;
+}
+
+/**
  * Deleting one device's data: unbind first, then erase everything that device produced. The
  * household, the other devices and their data are not touched.
  */
@@ -839,25 +919,7 @@ async function deleteDevice(request, env, device, bodyBytes) {
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
   if (!target.revoked_at) await unbindDevice(env, device.household_id, target, device.id);
 
-  const stmts = [
-    env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM device_status WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM locations WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM safe_zones WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM commands WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM photos WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM avatars WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM protection_events WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM device_apps WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM command_states WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM relink_requests WHERE household_id = ? AND (old_device_id = ? OR new_device_id = ?)")
-      .bind(target.household_id, target.id, target.id),
-    env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM rate_limits WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM events WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM device_bindings WHERE device_id = ?").bind(target.id),
-    env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(target.id),
-  ];
+  const stmts = purgeDevice(env, target, "device");
   await env.DB.batch(stmts);
   await audit(env, device.household_id, device.id, "device_deleted", target.id, null);
   return json({ deleted: true, device_id: target.id }, 200);
@@ -1343,40 +1405,14 @@ async function deleteAccount(env, device) {
   const ids = (devices.results || []).map((d) => d.id);
 
   // One batch, not a loop of awaits. D1 runs a batch as a single transaction, so a half-deleted
-  // household cannot be left behind, and it counts as one query against the per-invocation limit
-  // (50 on the free plan) instead of one per device per table.
+  // household cannot be left behind.
   const stmts = [];
   // Revoke first, through the same rule the revoke route uses: anything holding a live socket for
   // this household sees a revoked device before its rows disappear.
   stmts.push(env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE household_id = ? AND revoked_at IS NULL")
     .bind(nowMs(), householdId));
-  const perDevice = [
-    "DELETE FROM device_keys WHERE device_id = ?",
-    "DELETE FROM device_status WHERE device_id = ?",
-    "DELETE FROM locations WHERE device_id = ?",
-    "DELETE FROM safe_zones WHERE device_id = ?",
-    "DELETE FROM commands WHERE device_id = ?",
-    "DELETE FROM protection_events WHERE device_id = ?",
-    "DELETE FROM device_apps WHERE device_id = ?",
-    "DELETE FROM command_states WHERE device_id = ?",
-    "DELETE FROM nonces WHERE device_id = ?",
-    "DELETE FROM rate_limits WHERE device_id = ?",
-  ];
-  for (const id of ids) {
-    for (const sql of perDevice) stmts.push(env.DB.prepare(sql).bind(id));
-  }
-  // Profile pictures belong to the household, not to the device that uploaded them: a child's
-  // picture was set by the parent, so deleting devices one by one would never reach it.
-  stmts.push(env.DB.prepare("DELETE FROM photos WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM avatars WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM events WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM pair_codes WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM relink_requests WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM device_bindings WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM devices WHERE household_id = ?").bind(householdId));
-  // Account deletion erases its audit history too; no household/device identifiers remain.
-  stmts.push(env.DB.prepare("DELETE FROM audit_log WHERE household_id = ?").bind(householdId));
-  stmts.push(env.DB.prepare("DELETE FROM households WHERE id = ?").bind(householdId));
+  // purgeDevice owns the list of tables; there is no second copy of it here.
+  stmts.push(...purgeDevice(env, { household_id: householdId }, "household"));
   await env.DB.batch(stmts);
   return json({ deleted: true, devices: ids.length }, 200);
 }
