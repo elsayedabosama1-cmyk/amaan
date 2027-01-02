@@ -28,6 +28,8 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.Amaan">
+        <!-- The parent companion is part of the child-monitoring parental-control product. -->
+        <meta-data android:name="isMonitoringTool" android:value="child_monitoring" />
 
         <activity
             android:name=".ui.MainActivity"
