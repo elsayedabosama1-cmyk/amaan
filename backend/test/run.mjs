@@ -1128,6 +1128,9 @@ function jpegBytes(n, seed = 1) {
       one("SELECT COUNT(*) AS n FROM events WHERE household_id = ?", hhId) > 0,
     "no data to delete");
 
+  // Isolate the expiry assertion from earlier pending commands in this same household.
+  db.prepare("UPDATE commands SET acked_at = ?, status = 'executed' WHERE device_id = ? AND acked_at IS NULL")
+    .run(Date.now(), kid.id);
   const stale = await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "location" });
   db.prepare("UPDATE commands SET created_at = ? WHERE id = ?").run(Date.now() - 25 * 60 * 60 * 1000, stale.body.id);
   const staleNext = await call(kid, "GET", "/v1/command/next");
