@@ -23,6 +23,13 @@ class EventPayloadTest {
         "sha256":"ab4f3a10","live":true}"""
 
     @Test
+    fun eventCursorSecondsAreConvertedToRelayMilliseconds() {
+        assertEquals(1797637124000L, relaySinceMillis(1797637124L))
+        assertEquals(1797637124000L, relaySinceMillis(1797637124000L))
+        assertEquals(0L, relaySinceMillis(0L))
+    }
+
+    @Test
     fun flattenedLocationIsReadable() {
         val event = parseEvent(JSONObject(locationJson))
         assertNotNull(event)
