@@ -66,3 +66,5 @@ wrangler deploy
 ```
 node test/run.mjs
 ```
+
+backend/deployed/worker.bundle.js هو الناتج المنشور فعليًا على كلاودفلير (Workers → amaan-backend). ناتج بناء، مش للتحرير؛ مرجع لحد ما المسارات الناقصة تتنقل للسورس.
