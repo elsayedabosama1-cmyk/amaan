@@ -218,7 +218,14 @@ async function authenticate(request, env, bodyBytes, { allowUnregistered = false
     // the caller holds the private half. Anything else must already be registered.
     return { deviceId, ts, nonce, sig, pendingKey: true };
   }
-  if (!keyRow) return { error: "unknown_device", status: 401 };
+  if (!keyRow) {
+    // A rotation deletes the old key and revokes the old device in one step. The app reads the
+    // answer to that follow-up call as proof that the old identity is gone and finishes its reset,
+    // so a device that still exists and is revoked has to say so instead of looking unknown.
+    const gone = await env.DB.prepare("SELECT revoked_at FROM devices WHERE id = ?").bind(deviceId).first();
+    if (gone && gone.revoked_at) return { error: "device_revoked", status: 403 };
+    return { error: "unknown_device", status: 401 };
+  }
 
   const url = new URL(request.url);
   const bodyHash = await sha256Hex(bodyBytes);
@@ -470,6 +477,8 @@ async function handleRequest(request, env, ctx) {
         return await relinkDecide(request, env, device, bodyBytes, true);
       case "/v1/relink/reject":
         return await relinkDecide(request, env, device, bodyBytes, false);
+      case "/v1/device/rotate":
+        return await rotateDevice(request, env, device, bodyBytes);
       case "/v1/device/revoke":
         return await revokeDevice(request, env, device, bodyBytes);
       case "/v1/device":
@@ -837,6 +846,110 @@ async function revokeDevice(request, env, device, bodyBytes) {
   if (target.revoked_at) return json({ ok: true, revoked: true, already: true }, 200);
   await unbindDevice(env, device.household_id, target, device.id);
   return json({ ok: true, revoked: true }, 200);
+}
+
+/* ------------------------------------------------------------------ rotate */
+
+/**
+ * POST /v1/device/rotate — the parent replaces its own identity without losing the household.
+ *
+ * A new signing key and a new device id in one step, because two steps would leave a window with a
+ * revoked parent and children still in its household. The old key stops working at the same moment:
+ * no grace period, since a grace period is exactly the window the app is trying to close. Children,
+ * their bindings and their history are untouched; the household is the same one.
+ *
+ * Only the device itself can rotate itself: the target is the caller's own signed identity, and
+ * there is no device id in the body to point at someone else.
+ */
+const ROTATE_PER_HOUR = 3;
+
+async function rotateDevice(request, env, device, bodyBytes) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  const body = parseJson(bodyBytes);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_json" }, 400);
+  if (device.role !== "parent") return json({ error: "not_parent" }, 403);
+  if (!device.household_id) return json({ error: "no_household" }, 409);
+
+  // At most three calls an hour from one device. This route destroys an identity, and a client that
+  // keeps retrying a failure would otherwise burn through device ids.
+  const since = nowMs() - 60 * 60 * 1000;
+  const attempts = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM audit_log WHERE actor_device_id = ? AND action = 'device_rotate_attempt' AND ts >= ?",
+  ).bind(device.id, since).first();
+  if ((attempts ? attempts.n : 0) >= ROTATE_PER_HOUR) return json({ error: "rate_limited" }, 429);
+  await audit(env, device.household_id, device.id, "device_rotate_attempt", null, null);
+
+  // The body carries only these three fields; anything else is a client that misunderstood the
+  // route, and answering it would rotate an identity on a guess.
+  const allowed = new Set(["new_device_id", "new_pubkey", "reason"]);
+  if (Object.keys(body).some((k) => !allowed.has(k))) return json({ error: "bad_request" }, 400);
+
+  const pubkey = body.new_pubkey;
+  if (!pubkey || typeof pubkey !== "object" || !pubkey.x || !pubkey.y) return json({ error: "bad_pubkey" }, 400);
+  const jwk = { kty: "EC", crv: "P-256", x: String(pubkey.x), y: String(pubkey.y) };
+  try {
+    await crypto.subtle.importKey("jwk", Object.assign({ ext: true }, jwk), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  } catch (e) {
+    return json({ error: "bad_pubkey" }, 400);
+  }
+
+  const wanted = body.new_device_id === undefined || body.new_device_id === null ? "" : String(body.new_device_id);
+  if (wanted && !/^[A-Za-z0-9._:-]{8,120}$/.test(wanted)) return json({ error: "bad_request" }, 400);
+  const newDeviceId = wanted || newId("dev");
+  if (wanted) {
+    const taken = await env.DB.prepare("SELECT id FROM devices WHERE id = ?").bind(wanted).first();
+    if (taken) return json({ error: "device_id_taken" }, 409);
+  }
+
+  // A key belongs to one device. The caller's own key is being replaced in this same step, so it is
+  // not a conflict with itself.
+  const pattern = `%"x":"${jwk.x.replace(/[\\%_]/g, (c) => "\\" + c)}"%`;
+  const holders = await env.DB.prepare("SELECT device_id, pubkey FROM device_keys WHERE pubkey LIKE ? ESCAPE '\\'")
+    .bind(pattern)
+    .all();
+  const clash = (holders.results || []).some((r) => {
+    if (r.device_id === device.id) return false;
+    try {
+      const other = JSON.parse(r.pubkey);
+      return other.x === jwk.x && other.y === jwk.y;
+    } catch (e) {
+      return false;
+    }
+  });
+  if (clash) return json({ error: "device_key_conflict" }, 403);
+
+  const now = nowMs();
+  const reason = body.reason ? String(body.reason).slice(0, 80) : "user_reset";
+  const children = await env.DB.prepare(
+    "SELECT id FROM devices WHERE household_id = ? AND role = 'child' AND revoked_at IS NULL",
+  ).bind(device.household_id).all();
+
+  // One batch, so the old identity cannot be revoked without the new one existing.
+  await env.DB.batch([
+    env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, device.id),
+    env.DB.prepare("UPDATE device_bindings SET revoked_at = ? WHERE device_id = ? AND household_id = ? AND revoked_at IS NULL")
+      .bind(now, device.id, device.household_id),
+    env.DB.prepare("DELETE FROM device_keys WHERE device_id = ?").bind(device.id),
+    env.DB.prepare("DELETE FROM nonces WHERE device_id = ?").bind(device.id),
+    env.DB.prepare("UPDATE commands SET acked_at = ?, status = 'cancelled' WHERE device_id = ? AND acked_at IS NULL")
+      .bind(now, device.id),
+    env.DB.prepare("INSERT INTO devices (id, household_id, role, name, created_at) VALUES (?, ?, 'parent', ?, ?)")
+      .bind(newDeviceId, device.household_id, device.name || null, now),
+    env.DB.prepare("INSERT INTO device_keys (device_id, pubkey, created_at) VALUES (?, ?, ?)")
+      .bind(newDeviceId, JSON.stringify(jwk), now),
+    env.DB.prepare("INSERT INTO device_bindings (id, household_id, device_id, bound_at) VALUES (?, ?, ?, ?)")
+      .bind(newId("bind"), device.household_id, newDeviceId, now),
+  ]);
+  await audit(env, device.household_id, device.id, "device_rotated", newDeviceId, { reason });
+
+  return json({
+    ok: true,
+    device_id: newDeviceId,
+    household_id: device.household_id,
+    rotated_at: now,
+    children: (children.results || []).map((r) => r.id),
+    old_key_revoked_at: now,
+  }, 200);
 }
 
 /* ------------------------------------------------------------------ relink */

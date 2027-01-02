@@ -1615,5 +1615,108 @@ function jpegBytes(n, seed = 1) {
     db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(old4.id).revoked_at !== null);
 }
 
+// ------------------------------------- 35. rotate: the parent's identity in one step
+// New key, new device id, same household, and the old key dead the same instant. The app treats
+// `device_revoked` on a follow-up call as proof that the old identity is gone, so the old device has
+// to answer that even after its key row is gone.
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل التدوير", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+  const pending = await sendCommand(hh.parent, { device_id: kid.id, type: "location" });
+
+  const byChild = await call(kid, "POST", "/v1/device/rotate", { new_pubkey: kid.pubkey });
+  check("rotate: a child cannot rotate", byChild.status === 403 && byChild.body.error === "not_parent", JSON.stringify(byChild.body));
+
+  const next = await device();
+  const rotated = await call(hh.parent, "POST", "/v1/device/rotate", { new_pubkey: next.pubkey });
+  check("rotate: the parent rotates", rotated.status === 200 && rotated.body.ok === true, JSON.stringify(rotated.body));
+  check("rotate: the household is the same one", rotated.body.household_id === hh.householdId, JSON.stringify(rotated.body));
+  check("rotate: a new device id is generated", typeof rotated.body.device_id === "string" && rotated.body.device_id !== hh.parent.id);
+  check("rotate: the answer lists the children", Array.isArray(rotated.body.children) && rotated.body.children.includes(kid.id), JSON.stringify(rotated.body.children));
+  check("rotate: the old key revocation time is reported", typeof rotated.body.old_key_revoked_at === "number", JSON.stringify(rotated.body));
+
+  const oldRow = db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(hh.parent.id);
+  check("rotate: the old device is revoked", oldRow.revoked_at !== null, JSON.stringify(oldRow));
+  check("rotate: the old key is gone",
+    db.prepare("SELECT COUNT(*) AS n FROM device_keys WHERE device_id = ?").get(hh.parent.id).n === 0);
+  check("rotate: the old binding is revoked",
+    db.prepare("SELECT revoked_at FROM device_bindings WHERE device_id = ? AND household_id = ?").get(hh.parent.id, hh.householdId).revoked_at !== null);
+  const newRow = db.prepare("SELECT household_id, role, name, revoked_at FROM devices WHERE id = ?").get(rotated.body.device_id);
+  check("rotate: the new device is a live parent in the same household",
+    newRow.household_id === hh.householdId && newRow.role === "parent" && newRow.revoked_at === null, JSON.stringify(newRow));
+  check("rotate: the new device carries the same name", newRow.name === "بيت", JSON.stringify(newRow));
+
+  // The old identity is dead: its key is gone, and the answer says the device is revoked rather than
+  // unknown, which is what the app's reset waits for.
+  const stale = await call(hh.parent, "GET", "/v1/children");
+  check("rotate: the old identity answers device_revoked", stale.status === 403 && stale.body.error === "device_revoked", JSON.stringify(stale.body));
+
+  const working = { id: rotated.body.device_id, kp: next.kp, pubkey: next.pubkey };
+  const seesKids = await call(working, "GET", "/v1/children");
+  check("rotate: the new identity works at once",
+    seesKids.status === 200 && seesKids.body.children.some((c) => c.id === kid.id), JSON.stringify(seesKids.body));
+
+  // The child is untouched: same household, and the command queued before the rotation still arrives.
+  check("rotate: the child stays in the household",
+    db.prepare("SELECT household_id, revoked_at FROM devices WHERE id = ?").get(kid.id).household_id === hh.householdId);
+  const kidStillGets = await call(kid, "GET", "/v1/command/next");
+  check("rotate: the child's queued command survives",
+    kidStillGets.status === 200 && kidStillGets.body.command.id === pending.body.id, JSON.stringify(kidStillGets.body));
+
+  // A client that names its new id gets exactly that id.
+  const hh2 = await household();
+  const named = await device();
+  const chosen = crypto.randomUUID();
+  const withId = await call(hh2.parent, "POST", "/v1/device/rotate", { new_device_id: chosen, new_pubkey: named.pubkey, reason: "user_reset" });
+  check("rotate: a named device id is used as given",
+    withId.status === 200 && withId.body.device_id === chosen, JSON.stringify(withId.body));
+  const takenAgain = await call({ id: chosen, kp: named.kp, pubkey: named.pubkey }, "POST", "/v1/device/rotate", { new_device_id: chosen, new_pubkey: (await device()).pubkey });
+  check("rotate: a taken device id is refused", takenAgain.status === 409 && takenAgain.body.error === "device_id_taken", JSON.stringify(takenAgain.body));
+
+  // A key that belongs to another device cannot be reused.
+  const hh3 = await household();
+  const otherParent = await device();
+  await call(otherParent, "POST", "/v1/register", { role: "parent", name: "والد تاني", pubkey: otherParent.pubkey });
+  const clash = await call(hh3.parent, "POST", "/v1/device/rotate", { new_pubkey: otherParent.pubkey });
+  check("rotate: a key already used by another device is refused",
+    clash.status === 403 && clash.body.error === "device_key_conflict", JSON.stringify(clash.body));
+  check("rotate: a refused rotation changes nothing",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(hh3.parent.id).revoked_at === null);
+
+  // Bad input never rotates anything.
+  const hh4 = await household();
+  const unknownField = await call(hh4.parent, "POST", "/v1/device/rotate", { new_pubkey: (await device()).pubkey, device_id: hh4.parent.id });
+  check("rotate: an unknown field is refused", unknownField.status === 400 && unknownField.body.error === "bad_request", JSON.stringify(unknownField.body));
+  const badKey = await call(hh4.parent, "POST", "/v1/device/rotate", { new_pubkey: { kty: "EC", crv: "P-256", x: "nope", y: "nope" } });
+  check("rotate: an unusable key is refused", badKey.status === 400 && badKey.body.error === "bad_pubkey", JSON.stringify(badKey.body));
+  const missingKey = await call(hh4.parent, "POST", "/v1/device/rotate", {});
+  check("rotate: a missing key is refused", missingKey.status === 400 && missingKey.body.error === "bad_pubkey", JSON.stringify(missingKey.body));
+  const badBody = await call(hh4.parent, "POST", "/v1/device/rotate", [1, 2, 3]);
+  check("rotate: a non-object body is refused", badBody.status === 400 && badBody.body.error === "bad_json", JSON.stringify(badBody.body));
+  check("rotate: none of the refused calls rotated the device",
+    db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(hh4.parent.id).revoked_at === null);
+
+  // Three calls an hour, then the fourth is refused. The attempts themselves count, so a client that
+  // loops on a failure cannot keep trying.
+  const hh5 = await household();
+  const bad = { kty: "EC", crv: "P-256", x: "nope", y: "nope" };
+  for (let i = 0; i < 3; i++) await call(hh5.parent, "POST", "/v1/device/rotate", { new_pubkey: bad });
+  const limited = await call(hh5.parent, "POST", "/v1/device/rotate", { new_pubkey: (await device()).pubkey });
+  check("rotate: the fourth call in an hour is rate limited",
+    limited.status === 429 && limited.body.error === "rate_limited", JSON.stringify(limited.body));
+
+  // A parent that belongs to no household has nothing to rotate.
+  const orphan = await device();
+  db.prepare("INSERT INTO devices (id, household_id, role, name, created_at) VALUES (?, NULL, 'parent', ?, ?)")
+    .run(orphan.id, "بلا بيت", Date.now());
+  db.prepare("INSERT INTO device_keys (device_id, pubkey, created_at) VALUES (?, ?, ?)")
+    .run(orphan.id, JSON.stringify(orphan.pubkey), Date.now());
+  const noHousehold = await call(orphan, "POST", "/v1/device/rotate", { new_pubkey: (await device()).pubkey });
+  check("rotate: a parent without a household is refused",
+    noHousehold.status === 409 && noHousehold.body.error === "no_household", JSON.stringify(noHousehold.body));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
