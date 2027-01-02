@@ -668,6 +668,10 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   db.prepare("INSERT INTO locations (id, device_id, household_id, lat, lon, accuracy, ts) VALUES (?, ?, ?, ?, ?, ?, ?)").run("loc-new", kid.id, v3.householdId, 30, 31, 5, now - 3 * DAY);
   db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-old", v3.householdId, kid.id, "status", now - 91 * DAY);
   db.prepare("INSERT INTO events (id, household_id, device_id, type, ts) VALUES (?, ?, ?, ?, ?)").run("ev-new", v3.householdId, kid.id, "status", now - 5 * DAY);
+  db.prepare("INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("prot-old", v3.householdId, kid.id, "stopped", "protected", now - 91 * DAY);
+  db.prepare("INSERT INTO protection_events (id, household_id, device_id, state, prev_state, ts) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("prot-new", v3.householdId, kid.id, "paused", "protected", now - 5 * DAY);
   db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-old", v3.householdId, v3.parent.id, "register", kid.id, now - 181 * DAY);
   db.prepare("INSERT INTO audit_log (id, household_id, actor_device_id, action, target, ts) VALUES (?, ?, ?, ?, ?, ?)").run("aud-new", v3.householdId, v3.parent.id, "register", kid.id, now - 100 * DAY);
   db.prepare("INSERT INTO commands (id, household_id, device_id, type, created_at, acked_at) VALUES (?, ?, ?, ?, ?, ?)").run("cmd-old-acked", v3.householdId, kid.id, "photo_back", now - 40 * DAY, now - 39 * DAY);
@@ -686,11 +690,14 @@ async function callRaw(dev, method, urlPath, signedPath, body) {
   check("retention: a 31-day-old location is deleted", rowsOf("SELECT id FROM locations WHERE id = 'loc-old'").length === 0, "loc-old");
   check("retention: a 3-day-old location is kept", rowsOf("SELECT id FROM locations WHERE id = 'loc-new'").length === 1, "loc-new");
   check("retention: a 91-day-old event is deleted and a 5-day-old one kept", rowsOf("SELECT id FROM events WHERE id = 'ev-old'").length === 0 && rowsOf("SELECT id FROM events WHERE id = 'ev-new'").length === 1, "events");
+  check("retention: protection transitions older than 90 days are deleted while recent ones are kept",
+    rowsOf("SELECT id FROM protection_events WHERE id = 'prot-old'").length === 0 &&
+    rowsOf("SELECT id FROM protection_events WHERE id = 'prot-new'").length === 1, "protection_events");
   check("retention: audit rows remain for active accounts until account deletion", rowsOf("SELECT id FROM audit_log WHERE id = 'aud-old'").length === 1 && rowsOf("SELECT id FROM audit_log WHERE id = 'aud-new'").length === 1, "audit");
   check("retention: an acked command past 30 days is deleted, an unacked one is kept", rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-acked'").length === 0 && rowsOf("SELECT id FROM commands WHERE id = 'cmd-old-open'").length === 1, "commands");
   check("retention: an expired pairing code is deleted, a valid one kept", rowsOf("SELECT code FROM pair_codes WHERE code = 'EXPIRED1'").length === 0 && rowsOf("SELECT code FROM pair_codes WHERE code = 'VALIDCD1'").length === 1, "codes");
   check("retention: old and fetched photos are deleted, while a fresh un-fetched photo is kept", rowsOf("SELECT id FROM photos WHERE id = ?", oldPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", fetchedPhoto.body.id).length === 0 && rowsOf("SELECT id FROM photos WHERE id = ?", freshPhoto.body.id).length === 1, "photos");
-  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 5, "runs");
+  check("retention: every table records what it deleted", rowsOf("SELECT table_name FROM retention_runs WHERE ran_at > ?", now - 60000).length === 6, "runs");
 }
 
 // ---------------------------------------------------------------- 24. photo quotas and the storage counter
