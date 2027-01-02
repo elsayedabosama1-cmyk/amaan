@@ -1089,10 +1089,16 @@ function jpegBytes(n, seed = 1) {
   check("avatar: another household cannot touch this child's picture",
     stranger.status === 403 && stranger.body.error === "not_your_device", JSON.stringify(stranger.body));
 
+  await call(parent, "GET", "/v1/protection");
+  const protectionBefore = db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(kidA.id);
+  check("device deletion: protection history exists before deletion", protectionBefore.n > 0, String(protectionBefore.n));
   const deleted = await call(parent, "DELETE", "/v1/device", { device_id: kidA.id });
   const goneRow = db.prepare("SELECT COUNT(*) AS n FROM avatars WHERE device_id = ?").get(kidA.id);
+  const goneProtection = db.prepare("SELECT COUNT(*) AS n FROM protection_events WHERE device_id = ?").get(kidA.id);
   check("avatar: deleting the device removes its picture too",
     deleted.status === 200 && goneRow && goneRow.n === 0, JSON.stringify(goneRow));
+  check("device deletion: protection history is erased with the device",
+    goneProtection && goneProtection.n === 0, JSON.stringify(goneProtection));
 }
 
 // --------------------------------------------- 28. deleting an account leaves nothing behind
@@ -1110,6 +1116,7 @@ function jpegBytes(n, seed = 1) {
   await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "lock" });
   await putAvatar(hh.parent, jpegBytes(2048, 42), kid.id);
   await putAvatar(hh.parent, jpegBytes(2048, 43));
+  await call(hh.parent, "GET", "/v1/protection");
 
   const hhId = hh.householdId;
   const one = (sql, arg) => (db.prepare(sql).get(arg) || {}).n || 0;
@@ -1121,10 +1128,18 @@ function jpegBytes(n, seed = 1) {
       one("SELECT COUNT(*) AS n FROM events WHERE household_id = ?", hhId) > 0,
     "no data to delete");
 
+  const stale = await call(hh.parent, "POST", "/v1/command", { device_id: kid.id, type: "location" });
+  db.prepare("UPDATE commands SET created_at = ? WHERE id = ?").run(Date.now() - 25 * 60 * 60 * 1000, stale.body.id);
+  const staleNext = await call(kid, "GET", "/v1/command/next");
+  const staleRow = db.prepare("SELECT status, acked_at FROM commands WHERE id = ?").get(stale.body.id);
+  check("commands: a stale action is never delivered after reconnect",
+    staleNext.status === 204 && staleRow.status === "expired" && staleRow.acked_at != null,
+    JSON.stringify({ status: staleNext.status, row: staleRow }));
+
   const del = await call(hh.parent, "DELETE", "/v1/account", {});
   check("account: deletion succeeds", del.status === 200, `${del.status} ${JSON.stringify(del.body)}`);
 
-  const byHousehold = ["avatars", "photos", "events", "commands", "locations", "device_status",
+  const byHousehold = ["avatars", "protection_events", "photos", "events", "commands", "locations", "device_status",
     "safe_zones", "pair_codes", "device_bindings", "audit_log"];
   for (const table of byHousehold) {
     const n = one(`SELECT COUNT(*) AS n FROM ${table} WHERE household_id = ?`, hhId);
