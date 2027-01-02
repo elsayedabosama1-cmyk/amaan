@@ -1200,5 +1200,35 @@ function jpegBytes(n, seed = 1) {
     self.status === 200 && self.body.revoked === hh.parent.id, JSON.stringify(self.body));
 }
 
+// ------------------------- 30. the tables the deployed worker writes exist with the right columns
+// The published bundle inserts into these three tables; a schema that lacks them fails on the first
+// blocked app or the first relink, in production, with no test to catch it.
+{
+  const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  const expected = {
+    device_apps: ["device_id", "household_id", "package", "label", "updated_at"],
+    command_states: ["command_id", "household_id", "device_id", "issued_by", "type", "package",
+      "label", "until", "state", "reason", "created_at", "updated_at"],
+    relink_requests: ["id", "household_id", "old_device_id", "new_device_id", "requested_by",
+      "code", "status", "same_key", "created_at", "expires_at", "claimed_at", "decided_at"],
+  };
+  for (const [table, want] of Object.entries(expected)) {
+    const have = columns(table);
+    check(`schema: ${table} has the columns the deployed worker writes`,
+      want.every((c) => have.includes(c)), JSON.stringify({ want, have }));
+  }
+  // The exact insert shapes, so a renamed or retyped column fails here rather than at runtime.
+  const now = Date.now();
+  db.prepare("INSERT INTO device_apps (device_id, household_id, package, label, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run("d-apps", "h-apps", "com.example.app", "Example", now);
+  db.prepare("INSERT INTO command_states (command_id, household_id, device_id, issued_by, type, package, label, until, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)")
+    .run("c-apps", "h-apps", "d-apps", "p-apps", "block_app", "com.example.app", "Example", now + 60000, now, now);
+  db.prepare("INSERT INTO relink_requests (id, household_id, old_device_id, requested_by, created_at, expires_at, status, code) VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?)")
+    .run("r-apps", "h-apps", "d-old", "p-apps", now, now + 600000, "ABCD2345");
+  check("schema: a block command and a relink request can be written",
+    db.prepare("SELECT state FROM command_states WHERE command_id = ?").get("c-apps").state === "pending" &&
+    db.prepare("SELECT code FROM relink_requests WHERE id = ?").get("r-apps").code === "ABCD2345");
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
