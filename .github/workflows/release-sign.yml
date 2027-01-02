@@ -149,13 +149,41 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging child-app/app/build/outputs/apk/release/*.apk | head -1
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging parent-app/app/build/outputs/apk/release/*.apk | head -1
 
+      - name: Name the APKs and record what was built
+        run: |
+          set -e
+          mkdir -p dist
+          CHILD_VN=$(grep -oE 'versionName = "[^"]+"' child-app/app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)"/\1/')
+          PARENT_VN=$(grep -oE 'versionName = "[^"]+"' parent-app/app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)"/\1/')
+          PARENT_VC=$(grep -oE 'versionCode = [0-9]+' parent-app/app/build.gradle.kts | head -1 | grep -oE '[0-9]+')
+          CHILD_APK="dist/amaan-child-${CHILD_VN}-vc${{ inputs.version_code }}.apk"
+          PARENT_APK="dist/amaan-parent-${PARENT_VN}-vc${PARENT_VC}.apk"
+          cp child-app/app/build/outputs/apk/release/app-release.apk "$CHILD_APK"
+          cp parent-app/app/build/outputs/apk/release/app-release.apk "$PARENT_APK"
+          {
+            echo "## Amaan signed release"
+            echo ""
+            echo "| file | size | sha256 |"
+            echo "|---|---|---|"
+            for f in dist/*.apk; do
+              echo "| $(basename "$f") | $(stat -c%s "$f") | $(sha256sum "$f" | awk '{print $1}') |"
+            done
+            echo ""
+            echo "<details><summary>certificates (apksigner --print-certs)</summary>"
+            echo ""
+            echo '```'
+            cat /tmp/child-certs.txt /tmp/parent-certs.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -l dist
+
       - name: Upload the signed APKs (7 days, artifacts only)
         uses: actions/upload-artifact@v4
         with:
           name: amaan-signed-release
-          path: |
-            child-app/app/build/outputs/apk/release/*.apk
-            parent-app/app/build/outputs/apk/release/*.apk
+          path: dist/*.apk
           retention-days: 7
           if-no-files-found: error
 
