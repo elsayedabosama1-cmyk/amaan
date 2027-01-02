@@ -1332,5 +1332,65 @@ function jpegBytes(n, seed = 1) {
   check("commands: a listed package is accepted", knownPkg.status === 201, JSON.stringify(knownPkg.body));
 }
 
+// ------------------------------------- 32. the installed-app list: replace, dedupe, and the ceiling
+{
+  const hh = await household();
+  const kid = await device();
+  await call(kid, "POST", "/v1/register", { role: "child", name: "طفل التطبيقات", pubkey: kid.pubkey });
+  await call(kid, "POST", "/v1/pair/claim", { code: hh.code });
+
+  const byParent = await call(hh.parent, "POST", "/v1/apps", { apps: [{ package: "com.x", label: "X" }] });
+  check("apps: only the child uploads its own list", byParent.status === 403 && byParent.body.error === "child_only", JSON.stringify(byParent.body));
+
+  const notArray = await call(kid, "POST", "/v1/apps", { apps: "com.x" });
+  check("apps: a body that is not a list is refused", notArray.status === 400 && notArray.body.error === "bad_request", JSON.stringify(notArray.body));
+
+  const tooMany = await call(kid, "POST", "/v1/apps", {
+    apps: Array.from({ length: 501 }, (_, i) => ({ package: "com.p" + i, label: "P" + i })),
+  });
+  check("apps: the 500 ceiling holds", tooMany.status === 413 && tooMany.body.error === "too_many_apps" && tooMany.body.max === 500, JSON.stringify(tooMany.body));
+
+  const first = await call(kid, "POST", "/v1/apps", {
+    apps: [
+      { package: "com.zebra", label: "Zebra" },
+      { package: "com.alpha", label: "Alpha" },
+      { package: "com.alpha", label: "Alpha again" },
+      { package: "   ", label: "blank" },
+      { package: "com.nolabel" },
+    ],
+  });
+  check("apps: duplicates and blanks are dropped, the label falls back to the package",
+    first.status === 200 && first.body.count === 3, JSON.stringify(first.body));
+
+  const read = await call(hh.parent, "GET", `/v1/apps?device_id=${kid.id}`);
+  check("apps: the parent reads them sorted by label",
+    read.status === 200 && read.body.apps.map((a) => a.package).join(",") === "com.alpha,com.nolabel,com.zebra",
+    JSON.stringify(read.body));
+  check("apps: every row carries package, label and updated_at",
+    read.body.apps.every((a) => typeof a.package === "string" && typeof a.label === "string" && a.updated_at > 0),
+    JSON.stringify(read.body.apps[0]));
+
+  const replaced = await call(kid, "POST", "/v1/apps", { apps: [{ package: "com.only", label: "Only" }] });
+  const after = await call(hh.parent, "GET", `/v1/apps?device_id=${kid.id}`);
+  check("apps: an upload replaces the whole list, it does not merge",
+    replaced.body.count === 1 && after.body.apps.length === 1 && after.body.apps[0].package === "com.only",
+    JSON.stringify(after.body));
+
+  const noId = await call(hh.parent, "GET", "/v1/apps");
+  check("apps: reading without a device id is a bad request", noId.status === 400 && noId.body.error === "bad_request", JSON.stringify(noId.body));
+
+  const stranger = await device();
+  await call(stranger, "POST", "/v1/register", { role: "parent", name: "غريب", pubkey: stranger.pubkey });
+  const peek = await call(stranger, "GET", `/v1/apps?device_id=${kid.id}`);
+  check("apps: another household cannot read the list", peek.status === 403 && peek.body.error === "not_your_device", JSON.stringify(peek.body));
+
+  const byChild = await call(kid, "GET", `/v1/apps?device_id=${kid.id}`);
+  check("apps: a child cannot read lists", byChild.status === 403 && byChild.body.error === "parent_only", JSON.stringify(byChild.body));
+
+  // The list is what makes a block possible: the package just uploaded is now accepted.
+  const block = await sendCommand(hh.parent, { device_id: kid.id, type: "block", payload: { package: "com.only" } });
+  check("apps: a package from the list can be blocked", block.status === 201, JSON.stringify(block.body));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
