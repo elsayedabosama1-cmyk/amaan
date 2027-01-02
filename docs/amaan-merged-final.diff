@@ -1,3 +1,205 @@
+diff --git a/.github/workflows/release-sign.yml b/.github/workflows/release-sign.yml
+new file mode 100755
+index 0000000..fb8cb60
+--- /dev/null
++++ b/.github/workflows/release-sign.yml
+@@ -0,0 +1,159 @@
++name: release-sign
++
++# Manual only. Builds the release APKs of both apps, signs them with the project's own keystores
++# and keeps them as artifacts. It does NOT create a release, upload anything public, or publish an
++# APK: publishing stays a separate, deliberate step.
++#
++# Required repository secrets (Settings -> Secrets and variables -> Actions):
++#   CHILD_KEYSTORE_B64        base64 of amaan-child-2027.jks
++#   CHILD_KEYSTORE_PASSWORD   the store/key password for that keystore
++#   CHILD_KEY_ALIAS           amaan-child
++#   PARENT_KEYSTORE_B64       base64 of amaan-parent-2027.jks
++#   PARENT_KEYSTORE_PASSWORD  the store/key password for that keystore
++#   PARENT_KEY_ALIAS          amaan-parent
++#
++# Nothing here is committed: the keystores are written to $RUNNER_TEMP only, and removed at the end
++# of the job whatever happens.
++
++on:
++  workflow_dispatch:
++    inputs:
++      version_code:
++        description: "versionCode لتطبيق الطفل (لازم يكون أكبر من آخر نسخة منشورة)"
++        required: true
++        default: "15"
++
++permissions:
++  contents: read
++
++env:
++  ANDROID_HOME: /usr/local/lib/android/sdk
++  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
++  # Fingerprints of the certificates this project signs with (see SIGNING.md).
++  CHILD_CERT_SHA256: "2D:6F:5E:E5:88:5B:3F:A2:D1:16:A4:C4:D9:74:56:C9:53:3C:C6:0E:0F:CA:7D:6E:4D:E2:23:2C:62:CB:00:BE"
++  PARENT_CERT_SHA256: "DE:2D:88:36:11:4A:65:E4:E7:86:ED:AF:82:7A:1B:2C:4D:7B:E3:9E:CC:12:EC:B9:69:E3:37:6E:F6:D8:E6:0A"
++
++jobs:
++  signed-release:
++    runs-on: ubuntu-latest
++    timeout-minutes: 60
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Set up JDK 17
++        uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: '17'
++
++      - name: Set up Android SDK command-line tools
++        uses: android-actions/setup-android@v3
++        with:
++          packages: platform-tools
++          accept-android-sdk-licenses: true
++
++      # child-app compiles against 36, parent-app against 35.
++      - name: Install Android platforms and build tools
++        run: |
++          yes | sdkmanager "platforms;android-36" "platforms;android-35" \
++                            "build-tools;36.0.0" "build-tools;35.0.0"
++
++      - name: Check the signing secrets are present
++        env:
++          CHILD_B64: ${{ secrets.CHILD_KEYSTORE_B64 }}
++          CHILD_PASS: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
++          PARENT_B64: ${{ secrets.PARENT_KEYSTORE_B64 }}
++          PARENT_PASS: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
++        run: |
++          set -e
++          missing=0
++          for v in CHILD_B64 CHILD_PASS PARENT_B64 PARENT_PASS; do
++            if [ -z "${!v}" ]; then echo "::error::secret for $v is empty"; missing=1; fi
++          done
++          if [ "$missing" = "1" ]; then
++            echo "::error::Add the keystore secrets before running this workflow. A build without them is debug-signed and must not be published."
++            exit 1
++          fi
++
++      - name: Write the keystores for this run only
++        env:
++          CHILD_B64: ${{ secrets.CHILD_KEYSTORE_B64 }}
++          PARENT_B64: ${{ secrets.PARENT_KEYSTORE_B64 }}
++        run: |
++          set -e
++          umask 077
++          printf '%s' "$CHILD_B64"  | base64 -d > "$RUNNER_TEMP/amaan-child-2027.jks"
++          printf '%s' "$PARENT_B64" | base64 -d > "$RUNNER_TEMP/amaan-parent-2027.jks"
++          keytool -list -keystore "$RUNNER_TEMP/amaan-child-2027.jks" \
++            -alias "${{ secrets.CHILD_KEY_ALIAS }}" \
++            -storepass "${{ secrets.CHILD_KEYSTORE_PASSWORD }}" > /dev/null
++          keytool -list -keystore "$RUNNER_TEMP/amaan-parent-2027.jks" \
++            -alias "${{ secrets.PARENT_KEY_ALIAS }}" \
++            -storepass "${{ secrets.PARENT_KEYSTORE_PASSWORD }}" > /dev/null
++          echo "both keystores open with the stored passwords"
++
++      - name: Build and sign the child release APK
++        working-directory: child-app
++        env:
++          AMAAN_KEYSTORE_PATH: ${{ runner.temp }}/amaan-child-2027.jks
++          AMAAN_STORE_PASSWORD: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
++          AMAAN_KEY_ALIAS: ${{ secrets.CHILD_KEY_ALIAS }}
++          AMAAN_KEY_PASSWORD: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
++          AMAAN_VERSION_CODE: ${{ inputs.version_code }}
++        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
++
++      - name: Verify the child certificate
++        run: |
++          set -e
++          APK=$(ls child-app/app/build/outputs/apk/release/*.apk | head -1)
++          echo "apk: $APK"
++          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/child-certs.txt
++          grep -q "$CHILD_CERT_SHA256" /tmp/child-certs.txt || {
++            echo "::error::the child APK is not signed with the project certificate ($CHILD_CERT_SHA256)"
++            exit 1
++          }
++          sha256sum "$APK" | tee /tmp/child-sha.txt
++
++      - name: Build and sign the parent release APK
++        working-directory: parent-app
++        env:
++          AMAAN_PARENT_KEYSTORE_PATH: ${{ runner.temp }}/amaan-parent-2027.jks
++          AMAAN_PARENT_STORE_PASSWORD: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
++          AMAAN_PARENT_KEY_ALIAS: ${{ secrets.PARENT_KEY_ALIAS }}
++          AMAAN_PARENT_KEY_PASSWORD: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
++        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
++
++      - name: Verify the parent certificate
++        run: |
++          set -e
++          APK=$(ls parent-app/app/build/outputs/apk/release/*.apk | head -1)
++          echo "apk: $APK"
++          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/parent-certs.txt
++          grep -q "$PARENT_CERT_SHA256" /tmp/parent-certs.txt || {
++            echo "::error::the parent APK is not signed with the project certificate ($PARENT_CERT_SHA256)"
++            exit 1
++          }
++          sha256sum "$APK" | tee /tmp/parent-sha.txt
++
++      - name: Report what was built
++        run: |
++          cat /tmp/child-sha.txt /tmp/parent-sha.txt
++          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging child-app/app/build/outputs/apk/release/*.apk | head -1
++          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging parent-app/app/build/outputs/apk/release/*.apk | head -1
++
++      - name: Upload the signed APKs (7 days, artifacts only)
++        uses: actions/upload-artifact@v4
++        with:
++          name: amaan-signed-release
++          path: |
++            child-app/app/build/outputs/apk/release/*.apk
++            parent-app/app/build/outputs/apk/release/*.apk
++          retention-days: 7
++          if-no-files-found: error
++
++      - name: Remove the keystores
++        if: always()
++        run: |
++          rm -f "$RUNNER_TEMP/amaan-child-2027.jks" "$RUNNER_TEMP/amaan-parent-2027.jks"
++          rm -f /tmp/child-certs.txt /tmp/parent-certs.txt
+diff --git a/amaan-open.md b/amaan-open.md
+new file mode 100755
+index 0000000..a586cf9
+--- /dev/null
++++ b/amaan-open.md
+@@ -0,0 +1,31 @@
++# amaan-open.md — اللي لسه ناقص في تطبيق الوالد (1.3.2)
++
++آخر تحديث: ٢ يناير ٢٠٢٧.
++
++## ١) `/v1/device/rotate` — مطلوب تنفيذه في الخادم
++
++إعادة ضبط جهاز الوالد بتشتغل دلوقتي على **بديل** لأن المسار الذري مش موجود في `backend/worker.js`:
++
++- التطبيق بيجرّب `POST /v1/device/rotate` الأول.
++- لو رجع `404`/`405` بينادي `POST /v1/revoke` (اللي بيقبل الجهاز يلغي نفسه)، وبعدها بيتأكد بنداء موقّع إن الهوية القديمة بقت `403 device_revoked`.
++- لو الإثبات نجح: مسح محلي + `POST /v1/register` بهوية جديدة.
++
++**أثر البديل:** `/v1/register` بيعمل **أسرة جديدة**، فالجهاز الجديد مش شايف الأجهزة الطفل القديمة، والتطبيق بيعرض `needsRepair = true` ورسالة إنهم محتاجين ربط من جديد. البيانات القديمة تفضل في أسرة يتيمة على الخادم.
++
++**المطلوب:** تنفيذ العقد المكتوب في `amaan-rotate-contract.md`. لما يتنفذ، التطبيق بيستخدمه تلقائيًا من غير أي تعديل: `retireOldIdentity()` في `data/ParentRepository.kt` بيدخل المسار الذري أولًا.
++
++## ٢) نطاق لكل طفل — مكتمل
++
++- كل أمر واستعلام بياخد `deviceId` صريح من الشاشة: `sendCommand`, `setZone`, `clearZone`, `refreshApps`, `refreshBlockCommands`, `blockApp`, `unblockApp`. و`AmaanApi.command()` بقى بياخد الجهاز الهدف بدل `store.childDeviceId`.
++- `MainActivity` بيحسب `shownChildId` (الطفل المعروض بالـid) وبيبعته مع كل نداء — مش «الطفل المختار حاليًا».
++- `RepoState` فيه مخازن لكل طفل: `appsByChild`, `appsAtByChild`, `blockCommandsByChild`, `zones`، والحقول المفردة (`apps`, `appsAt`, `blockCommands`, `zoneLat/zoneLon/zoneRadiusM`) بقت **إسقاط** للطفل المختار بس، وبتتحدث في نفس اللحظة من مفتاحه.
++- اتحذفت الحقول المفردة اللي كانت بتتملى من «أحدث حدث لأي طفل»: `location`, `locationAt`, `locationAccuracy`, `battery`, `locked`, `statusAt`, `lastPhotoPath`, `lastPhotoAt`. بيانات كل طفل بقت في `ChildView` بتاعتها بس.
++- مناطق الأمان بقت متخزنة لكل طفل (`Store.zones` + `ChildZones`)، فمنطقة طفل ما بتظهرش تحت اسم طفل تاني ولا بتضيع بعد إعادة التشغيل.
++
++## ٣) `USE_EXACT_ALARM` و`isMonitoringTool` في مانيفست الوالد
++
++ما اتلمستش في الشجرة دي (`AndroidManifest.xml` متطابق مع الأصل). القرار (شيل `USE_EXACT_ALARM`، سيب `SCHEDULE_EXACT_ALARM`، وتأكيد إن `isMonitoringTool` مرة واحدة) لسه محتاج يتنفذ — قرار محور ٣ مش محوري.
++
++## ٤) التوقيع
++
++`versionCode = 14` و`versionName = "1.3.2"` في `app/build.gradle.kts`. الـAPK اللي بنيته debug وغير موقّع بمفتاحك: للتأكيد على إن الشجرة بتتبني، مش للتوزيع.
 diff --git a/child-app/app/build.gradle.kts b/child-app/app/build.gradle.kts
 index cd95f90..9c3bd21 100755
 --- a/child-app/app/build.gradle.kts
@@ -526,6 +728,975 @@ index 55a1513..8797d31 100755
          assertEquals("amaan-relay.example.workers.dev", CommandAuth.audienceOf("https://amaan-relay.example.workers.dev/x"))
      }
  }
+diff --git a/parent-app/app/build.gradle.kts b/parent-app/app/build.gradle.kts
+index aaf4014..8db010a 100755
+--- a/parent-app/app/build.gradle.kts
++++ b/parent-app/app/build.gradle.kts
+@@ -33,8 +33,8 @@ android {
+         applicationId = "com.amaan.parent"
+         minSdk = 26
+         targetSdk = 35
+-        versionCode = 13
+-        versionName = "1.3.1"
++        versionCode = 14
++        versionName = "1.3.2"
+         resourceConfigurations += listOf("ar", "en")
+ 
+         // Optional single-ABI build for a small installable APK:
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/BlockLogic.kt b/parent-app/app/src/main/java/com/amaan/parent/data/BlockLogic.kt
+index 6e8ac91..84c29c9 100755
+--- a/parent-app/app/src/main/java/com/amaan/parent/data/BlockLogic.kt
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/BlockLogic.kt
+@@ -246,8 +246,10 @@ object BlockLogic {
+             )
+             BlockState.ACTIVE -> CommandNotice(
+                 title = if (lifting) "تم إلغاء حجب «$app»" else "تم حجب «$app»",
++                // The app is named by its visible label, never by the package name; a package
++                // without a label falls back to the package itself.
+                 text = if (lifting) "«$app» بقى متاح تاني على موبايل $who."
+-                else "الحجب اتفعّل على موبايل $who.",
++                else "الحجب اتفعّل على موبايل $who — $app.",
+                 tag = cmd.id.hashCode()
+             )
+             BlockState.FAILED -> CommandNotice(
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/ChildZones.kt b/parent-app/app/src/main/java/com/amaan/parent/data/ChildZones.kt
+new file mode 100755
+index 0000000..59d7341
+--- /dev/null
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/ChildZones.kt
+@@ -0,0 +1,46 @@
++package com.amaan.parent.data
++
++import org.json.JSONObject
++
++/**
++ * The safe zone of every child, stored on this phone as one small JSON object.
++ *
++ * One key per child device id, so a zone drawn for one child can never be read back as another
++ * child's. A malformed or half-written value decodes to an empty map rather than to a guess: the
++ * worst outcome here is a zone the parent has to draw again, never a circle around the wrong child.
++ */
++object ChildZones {
++
++    fun encode(zones: Map<String, ChildZone>): String {
++        val json = JSONObject()
++        for ((deviceId, zone) in zones) {
++            if (deviceId.isBlank()) continue
++            json.put(
++                deviceId,
++                JSONObject()
++                    .put("lat", zone.lat)
++                    .put("lon", zone.lon)
++                    .put("radius_m", zone.radiusM)
++            )
++        }
++        return json.toString()
++    }
++
++    fun decode(raw: String?): Map<String, ChildZone> {
++        if (raw.isNullOrBlank()) return emptyMap()
++        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
++        val out = LinkedHashMap<String, ChildZone>()
++        val keys = json.keys()
++        while (keys.hasNext()) {
++            val id = keys.next()
++            val o = json.optJSONObject(id) ?: continue
++            if (!o.has("lat") || !o.has("lon")) continue
++            val lat = o.optDouble("lat", Double.NaN)
++            val lon = o.optDouble("lon", Double.NaN)
++            if (lat.isNaN() || lon.isNaN()) continue
++            val radius = o.optInt("radius_m", 300).coerceAtLeast(50)
++            out[id] = ChildZone(lat, lon, radius)
++        }
++        return out
++    }
++}
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/EventCursor.kt b/parent-app/app/src/main/java/com/amaan/parent/data/EventCursor.kt
+new file mode 100755
+index 0000000..d17019a
+--- /dev/null
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/EventCursor.kt
+@@ -0,0 +1,46 @@
++package com.amaan.parent.data
++
++/**
++ * The event cursor: this app keeps event timestamps in milliseconds, and the relay's
++ * `GET /v1/events?since=` filter is in milliseconds too.
++ *
++ * Two things went wrong around this cursor and both are fixed here:
++ *
++ *  - A build that stored the cursor in **seconds** sent a value a thousand times too small, so the
++ *    relay re-sent history on every poll. [toRelayMillis] recognises such a value by its magnitude
++ *    and converts it once; a real millisecond value is never multiplied.
++ *  - The poll re-read a tolerance behind the cursor so an event written in the same instant is not
++ *    lost. That tolerance used to be `2` — two milliseconds, which is the right number only if the
++ *    cursor were in seconds. [TOLERANCE_MS] keeps it at two seconds in the unit the relay reads.
++ */
++object EventCursor {
++
++    /** 2001-09-09 in milliseconds: no real cursor from this app is below this. */
++    private const val MILLIS_FLOOR = 1_000_000_000_000L
++
++    /** Re-read window on every poll, so an event that landed in the same instant is not skipped. */
++    const val TOLERANCE_MS = 2_000L
++
++    /** The value the relay expects in `since`. Seconds are converted, milliseconds are kept. */
++    fun toRelayMillis(cursor: Long): Long = when {
++        cursor <= 0L -> 0L
++        cursor < MILLIS_FLOOR -> cursor * 1000L
++        else -> cursor
++    }
++
++    /** Where the next poll starts: the stored cursor minus the tolerance, never below zero. */
++    fun windowStart(cursor: Long): Long {
++        val ms = toRelayMillis(cursor)
++        return if (ms <= 0L) 0L else (ms - TOLERANCE_MS).coerceAtLeast(0L)
++    }
++
++    /**
++     * What to store after a poll: the newest event's time, converted to the same unit the relay
++     * reads, so the cursor never drifts between units across builds.
++     */
++    fun nextCursor(newestEventMs: Long, previous: Long): Long {
++        val previousMs = toRelayMillis(previous)
++        val newest = toRelayMillis(newestEventMs)
++        return maxOf(previousMs, newest)
++    }
++}
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/ParentRepository.kt b/parent-app/app/src/main/java/com/amaan/parent/data/ParentRepository.kt
+index ee893f0..ae6060e 100755
+--- a/parent-app/app/src/main/java/com/amaan/parent/data/ParentRepository.kt
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/ParentRepository.kt
+@@ -42,6 +42,7 @@ class ParentRepository private constructor(private val app: Context) {
+     private var initialLoadDone = false
+     private var commandsLoaded = false
+     private var lastHouseholdTry = 0L
++    private var lastProtectionTry = 0L
+     private var lastChildrenTry = 0L
+     private var lastStorageTry = 0L
+     private var lastCommandsTry = 0L
+@@ -61,12 +62,18 @@ class ParentRepository private constructor(private val app: Context) {
+                 styleUrl = store.styleUrl,
+                 serviceEnabled = store.serviceEnabled,
+                 knownNames = namesFrom(store.knownNames),
++                zones = ChildZones.decode(store.zones),
+                 events = cached
+             ),
+             cached
+         )
+     }
+ 
++    init {
++        // A reset that was interrupted resumes at the step it stopped on.
++        if (store.resetRecord.active) scope.launch { resetDevice() }
++    }
++
+     /* ------------------------------------------------------------ lifecycle */
+ 
+     fun acquire() {
+@@ -91,12 +98,27 @@ class ParentRepository private constructor(private val app: Context) {
+             pollJob = scope.launch {
+                 while (isActive) {
+                     refresh()
++                    // The protection state has its own clock, on purpose: the dashboard's state comes
++                    // from the relay, so a broken event feed must not freeze it on an old answer.
++                    val now = System.currentTimeMillis()
++                    if (now - lastProtectionTry > PROTECTION_POLL_MS) {
++                        lastProtectionTry = now
++                        val protectionResult = runCatching { refreshProtection() }.getOrNull()
++                        // A protection read that failed shows up as a stale state in the section, not
++                        // as a sync error: the event feed may be perfectly healthy.
++                        if (protectionResult?.isFailure == true && _state.value.sync.ok == true) {
++                            _state.value = _state.value.copy(error = null)
++                        }
++                    }
+                     delay(15_000L)
+                 }
+             }
+         }
+     }
+ 
++    /** The child the screen is showing right now; the projection, never a command target. */
++    private fun selectedChild(): String? = _state.value.selectedChildId ?: store.childDeviceId
++
+     private fun stopSync() {
+         socket?.stop()
+         socket = null
+@@ -164,6 +186,8 @@ class ParentRepository private constructor(private val app: Context) {
+             when (res.code) {
+                 201, 409 -> {
+                     store.registered = true
++                    val household = res.json?.optString("household_id").orEmpty()
++                    if (household.isNotBlank()) store.householdId = household
+                     refreshFromStore()
+                     _state.value = _state.value.copy(message = "الجهاز اتسجل. المفتاح جوه Keystore.")
+                     startSync()
+@@ -243,13 +267,18 @@ class ParentRepository private constructor(private val app: Context) {
+ 
+     /* -------------------------------------------------------------- commands */
+ 
+-    suspend fun sendCommand(type: String, payload: JSONObject? = null): Result<Unit> =
++    /**
++     * Sends one command to one child. [deviceId] is always the child the screen is about, so a
++     * command can never be delivered to a sibling because the selection moved on.
++     */
++    suspend fun sendCommand(deviceId: String, type: String, payload: JSONObject? = null): Result<Unit> =
+         withContext(Dispatchers.IO) {
+             if (!store.registered) {
+                 return@withContext fail("سجل الجهاز الأول")
+             }
+             try {
+-                val res = api.command(type, payload)
++                if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
++                val res = api.command(deviceId, type, payload)
+                 when {
+                     res.ok -> {
+                         _state.value = _state.value.copy(message = "الأمر اتبعت ✓")
+@@ -270,27 +299,48 @@ class ParentRepository private constructor(private val app: Context) {
+             }
+         }
+ 
+-    suspend fun setZone(lat: Double, lon: Double, radiusM: Int): Result<Unit> {
++    suspend fun setZone(deviceId: String, lat: Double, lon: Double, radiusM: Int): Result<Unit> {
++        if (deviceId.isBlank()) return fail("مفيش جهاز طفل محدد")
+         val payload = JSONObject()
+             .put("lat", lat)
+             .put("lon", lon)
+             .put("radius_m", radiusM)
+-        val result = sendCommand("set_zone", payload)
++        val result = sendCommand(deviceId, "set_zone", payload)
+         if (result.isSuccess) {
+-            store.zoneLat = lat
+-            store.zoneLon = lon
+-            store.zoneRadiusM = radiusM
+-            _state.value = _state.value.copy(zoneLat = lat, zoneLon = lon, zoneRadiusM = radiusM)
++            val selected = deviceId == selectedChild()
++            if (selected) {
++                // The single zone fields describe the selected child only; another child's zone
++                // is never shown under her name.
++                store.zoneLat = lat
++                store.zoneLon = lon
++                store.zoneRadiusM = radiusM
++            }
++            _state.value = _state.value.copy(
++                zones = _state.value.zones + (deviceId to ChildZone(lat, lon, radiusM)),
++                zoneLat = if (selected) lat else _state.value.zoneLat,
++                zoneLon = if (selected) lon else _state.value.zoneLon,
++                zoneRadiusM = if (selected) radiusM else _state.value.zoneRadiusM
++            )
++            store.zones = ChildZones.encode(_state.value.zones)
+         }
+         return result
+     }
+ 
+-    suspend fun clearZone(): Result<Unit> {
+-        val result = sendCommand("clear_zone", null)
++    suspend fun clearZone(deviceId: String): Result<Unit> {
++        if (deviceId.isBlank()) return fail("مفيش جهاز طفل محدد")
++        val result = sendCommand(deviceId, "clear_zone", null)
+         if (result.isSuccess) {
+-            store.zoneLat = Double.NaN
+-            store.zoneLon = Double.NaN
+-            _state.value = _state.value.copy(zoneLat = null, zoneLon = null)
++            val selected = deviceId == selectedChild()
++            if (selected) {
++                store.zoneLat = Double.NaN
++                store.zoneLon = Double.NaN
++            }
++            _state.value = _state.value.copy(
++                zones = _state.value.zones - deviceId,
++                zoneLat = if (selected) null else _state.value.zoneLat,
++                zoneLon = if (selected) null else _state.value.zoneLon
++            )
++            store.zones = ChildZones.encode(_state.value.zones)
+         }
+         return result
+     }
+@@ -336,24 +386,129 @@ class ParentRepository private constructor(private val app: Context) {
+      * Full reset: revoke this device on the relay, then come back with a fresh device id and
+      * the same Keystore key.
+      */
++    /**
++     * Full reset of this parent device.
++     *
++     * The order is the whole point (see [ResetLogic]): the relay retires the old identity first and
++     * proves it, and only then does this phone erase anything. If any step is refused or the network
++     * is gone, the local registration stays exactly as it was and the record says why. If the phone
++     * dies mid-way, the next launch resumes from the step it stopped on.
++     */
+     suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
++        if (store.baseUrl.isBlank()) return@withContext fail("لازم تحط رابط الخادم الأول")
++        busy(true)
+         try {
+-            runCatching { api.revoke(store.deviceId) }
++            var record = store.resetRecord
++            if (!record.active) {
++                record = ResetRecord(
++                    phase = ResetPhase.PREPARED,
++                    oldDeviceId = store.deviceId,
++                    oldHouseholdId = store.householdId,
++                    startedAt = System.currentTimeMillis()
++                )
++                store.resetRecord = record
++            }
+             stopSync()
++
++            // 1) The relay retires the old identity and proves it with a call signed by the old key.
++            if (ResetLogic.nextStep(record) == ResetStep.CONTACT_SERVER) {
++                val refusal = retireOldIdentity(record)
++                val now = System.currentTimeMillis()
++                record = if (refusal == null) {
++                    ResetLogic.advance(record, ResetEvent.RevokedProof, now)
++                } else if (refusal.network) {
++                    ResetLogic.advance(record, ResetEvent.NetworkFailure, now)
++                } else {
++                    ResetLogic.advance(record, ResetEvent.RevokeRejected(refusal.code, refusal.detail), now)
++                }
++                store.resetRecord = record
++                if (ResetLogic.nextStep(record) != ResetStep.WIPE_LOCAL) {
++                    return@withContext fail(ResetLogic.blockedMessage(record))
++                }
++            }
++
++            // 2) Local wipe. Unreachable without the proof above.
++            val wiped = ResetLogic.advance(record, ResetEvent.LocalWiped, System.currentTimeMillis())
++            if (wiped.phase != ResetPhase.LOCAL_WIPED) {
++                return@withContext fail(ResetLogic.blockedMessage(record))
++            }
++            record = wiped
++            store.resetRecord = record
+             store.wipeRegistration()
+             PhotoStore.clear(app)
+             AvatarStore.clear(app)
+-            _state.value = RepoState(
+-                baseUrl = store.baseUrl,
+-                deviceName = store.deviceName,
+-                deviceId = store.deviceId,
+-                styleUrl = store.styleUrl,
+-                serviceEnabled = store.serviceEnabled
+-            )
+-            register()
++            _state.value = _state.value.copy(registered = false, childDeviceId = null, events = emptyList())
++            refreshFromStore()
++
++            // 3) The new identity on the relay, with the same Keystore key.
++            val res = api.register(store.deviceName.ifBlank { "أب" })
++            if (res.code != 201 && res.code != 409) {
++                val failed = ResetLogic.advance(
++                    record,
++                    ResetEvent.RegisterFailed(res.code, res.message()),
++                    System.currentTimeMillis()
++                )
++                store.resetRecord = failed
++                return@withContext fail(failed.lastError ?: "التسجيل الجديد فشل")
++            }
++            val newHousehold = res.json?.optString("household_id").orEmpty()
++            if (newHousehold.isNotBlank()) store.householdId = newHousehold
++            record = ResetLogic.advance(record, ResetEvent.Registered, System.currentTimeMillis())
++            record = record.copy(needsRepair = ResetLogic.needsRepair(record.oldHouseholdId, store.householdId))
++
++            // 4) Finish: the record is cleared only once the new identity is registered.
++            store.registered = true
++            store.resetRecord = ResetRecord()
++            refreshFromStore()
++            _state.value = _state.value.copy(message = ResetLogic.doneMessage(record))
++            startSync()
++            refresh()
++            Result.success(Unit)
+         } catch (e: Exception) {
+             fail("إعادة الضبط فشلت: ${e.message}")
++        } finally {
++            busy(false)
++        }
++    }
++
++    /** A refusal from the relay, or a network failure (code 0), with the words to show. */
++    private class RetireRefusal(val code: Int, val detail: String, val network: Boolean)
++
++    /**
++     * Retires the old identity on the relay. Returns null only when the relay proved it.
++     *
++     * `/v1/device/rotate` is the atomic route: one household, one key rotation, the children stay.
++     * When it is not deployed yet (404/405) the app falls back to `/v1/revoke`, which does accept a
++     * device revoking itself, and then proves the result with a signed call: only `403 device_revoked`
++     * counts as proof, because a route that silently no-ops would answer 200 as well.
++     */
++    private fun retireOldIdentity(record: ResetRecord): RetireRefusal? {
++        val rotate = try {
++            api.rotateDevice()
++        } catch (e: Exception) {
++            return RetireRefusal(0, e.message ?: "network", true)
++        }
++        if (rotate.ok) return null
++        if (rotate.code != 404 && rotate.code != 405) {
++            return RetireRefusal(rotate.code, rotate.message(), false)
++        }
++        val revoke = try {
++            api.revokeSelf(record.oldDeviceId)
++        } catch (e: Exception) {
++            return RetireRefusal(0, e.message ?: "network", true)
++        }
++        if (!revoke.ok && revoke.code != 404) {
++            return RetireRefusal(revoke.code, revoke.message(), false)
+         }
++        val proof = try {
++            api.protection()
++        } catch (e: Exception) {
++            return RetireRefusal(0, e.message ?: "network", true)
++        }
++        if (proof.code != 403) {
++            return RetireRefusal(proof.code, "الخادم لسه بيقبل هوية الجهاز القديمة", false)
++        }
++        return null
+     }
+ 
+     /* ----------------------------------------------------------------- events */
+@@ -361,7 +516,7 @@ class ParentRepository private constructor(private val app: Context) {
+     suspend fun refresh() = withContext(Dispatchers.IO) {
+         refreshLock.withLock {
+             if (!store.registered || store.baseUrl.isBlank()) return@withLock
+-            val since = if (store.lastEventTs <= 0L) 0L else (store.lastEventTs - 2L).coerceAtLeast(0L)
++            val since = EventCursor.windowStart(store.lastEventTs)
+             val res = try {
+                 api.events(since)
+             } catch (e: Exception) {
+@@ -392,7 +547,8 @@ class ParentRepository private constructor(private val app: Context) {
+             // discovered if the parent happens to open the blocking screen.
+             if (now - lastCommandsTry > 60_000L) {
+                 lastCommandsTry = now
+-                refreshBlockCommands()
++                val target = selectedChild()
++                if (!target.isNullOrBlank()) refreshBlockCommands(target)
+             }
+ 
+             val array = res.json?.optJSONArray("events") ?: return@withLock
+@@ -493,9 +649,7 @@ class ParentRepository private constructor(private val app: Context) {
+         store.lastEventTs = maxOf(store.lastEventTs, createdAt)
+         _state.value = derived(
+             _state.value.copy(
+-                events = merged,
+-                lastPhotoPath = path ?: _state.value.lastPhotoPath,
+-                lastPhotoAt = createdAt
++                events = merged
+             ),
+             merged
+         )
+@@ -568,9 +722,7 @@ class ParentRepository private constructor(private val app: Context) {
+                 children = devices,
+                 selectedChildId = selected?.id,
+                 childDeviceId = selected?.id,
+-                childName = selected?.name ?: store.childName,
+-                battery = selected?.battery ?: _state.value.battery,
+-                locked = selected?.locked ?: _state.value.locked
++                childName = selected?.name ?: store.childName
+             )
+             Result.success(Unit)
+         } catch (e: Exception) {
+@@ -650,16 +802,20 @@ class ParentRepository private constructor(private val app: Context) {
+      * GET /v1/apps for the selected child: the apps that child's phone reported. Nothing is invented
+      * when the list is empty — the screen says the phone has not uploaded one yet.
+      */
+-    suspend fun refreshApps(): Result<Unit> = withContext(Dispatchers.IO) {
+-        val child = _state.value.selectedChildId ?: store.childDeviceId
+-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
++    suspend fun refreshApps(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
++        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+         if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+         try {
+-            val res = api.apps(child)
++            val res = api.apps(deviceId)
+             if (!res.ok) return@withContext fail("قراءة تطبيقات الموبايل فشلت: ${res.message()}")
++            val apps = BlockLogic.parseApps(res.json)
++            val at = res.json?.optLong("updated_at", 0L) ?: 0L
++            val selected = deviceId == selectedChild()
+             _state.value = _state.value.copy(
+-                apps = BlockLogic.parseApps(res.json),
+-                appsAt = res.json?.optLong("updated_at", 0L) ?: 0L
++                appsByChild = _state.value.appsByChild + (deviceId to apps),
++                appsAtByChild = _state.value.appsAtByChild + (deviceId to at),
++                apps = if (selected) apps else _state.value.apps,
++                appsAt = if (selected) at else _state.value.appsAt
+             )
+             Result.success(Unit)
+         } catch (e: Exception) {
+@@ -668,16 +824,19 @@ class ParentRepository private constructor(private val app: Context) {
+     }
+ 
+     /** GET /v1/commands for the selected child, so the screen knows what is blocked right now. */
+-    suspend fun refreshBlockCommands(): Result<Unit> = withContext(Dispatchers.IO) {
+-        val child = _state.value.selectedChildId ?: store.childDeviceId
+-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
++    suspend fun refreshBlockCommands(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
++        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+         if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
+         try {
+-            val res = api.commands(child)
++            val res = api.commands(deviceId)
+             if (!res.ok) return@withContext fail("قراءة أوامر الحجب فشلت: ${res.message()}")
+             val commands = BlockLogic.parseCommands(res.json)
+-            _state.value = _state.value.copy(blockCommands = commands)
+-            announceCommandChanges(commands, child)
++            val selected = deviceId == selectedChild()
++            _state.value = _state.value.copy(
++                blockCommandsByChild = _state.value.blockCommandsByChild + (deviceId to commands),
++                blockCommands = if (selected) commands else _state.value.blockCommands
++            )
++            announceCommandChanges(commands, deviceId)
+             Result.success(Unit)
+         } catch (e: Exception) {
+             fail("قراءة أوامر الحجب فشلت: ${e.message}")
+@@ -709,14 +868,14 @@ class ParentRepository private constructor(private val app: Context) {
+      * Blocks one app for a duration. A null [minutes] means "until the parent lifts it", which is the
+      * only case the phone cannot end by itself, so the screen always offers the unblock for it.
+      */
+-    suspend fun blockApp(packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
+-        val child = _state.value.selectedChildId ?: store.childDeviceId
+-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
++    suspend fun blockApp(deviceId: String, packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
++        val child = deviceId
++        if (child.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+         try {
+             val until = BlockLogic.untilFor(minutes, System.currentTimeMillis())
+             val res = api.blockCommand(BlockLogic.blockBody(child, packageName, until))
+             if (!res.ok) return@withContext fail(blockError(res))
+-            refreshBlockCommands()
++            refreshBlockCommands(child)
+             Result.success(Unit)
+         } catch (e: Exception) {
+             fail("إرسال أمر الحجب فشل: ${e.message}")
+@@ -724,13 +883,13 @@ class ParentRepository private constructor(private val app: Context) {
+     }
+ 
+     /** Lifts a block now. The relay cancels a pending block for the same app before it is delivered. */
+-    suspend fun unblockApp(packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
+-        val child = _state.value.selectedChildId ?: store.childDeviceId
+-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
++    suspend fun unblockApp(deviceId: String, packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
++        val child = deviceId
++        if (child.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+         try {
+             val res = api.blockCommand(BlockLogic.unblockBody(child, packageName))
+             if (!res.ok) return@withContext fail(blockError(res))
+-            refreshBlockCommands()
++            refreshBlockCommands(child)
+             Result.success(Unit)
+         } catch (e: Exception) {
+             fail("إلغاء الحجب فشل: ${e.message}")
+@@ -764,6 +923,13 @@ class ParentRepository private constructor(private val app: Context) {
+             rememberNames(protection.children.map { it.deviceId to it.name })
+             announceRelinkClaims(protection)
+ 
++            // The relay keeps up to 50 historical transitions. On the first sync they are history,
++            // not news: the parent must not be woken for a change that happened before this phone
++            // ever asked.
++            if (!store.protectionAlertsInitialized) {
++                store.protectionNotifiedAt = protection.alerts.maxOfOrNull { it.ts } ?: 0L
++                store.protectionAlertsInitialized = true
++            }
+             val fresh = ProtectionLogic.newAlerts(protection.alerts, store.protectionNotifiedAt)
+             for (alert in fresh) {
+                 val title = ProtectionLogic.alertTitle(alert) ?: continue
+@@ -965,7 +1131,6 @@ class ParentRepository private constructor(private val app: Context) {
+                         childDeviceId = null,
+                         pairCode = null,
+                         events = emptyList(),
+-                        lastPhotoPath = null,
+                         message = "اتحذف جهاز الابنة وبياناته."
+                     )
+                 }
+@@ -991,12 +1156,18 @@ class ParentRepository private constructor(private val app: Context) {
+         store.childDeviceId = deviceId
+         val child = _state.value.children.firstOrNull { it.id == deviceId }
+         if (child?.name != null) store.childName = child.name
++        val zone = _state.value.zones[deviceId]
+         _state.value = _state.value.copy(
+             selectedChildId = deviceId,
+             childDeviceId = deviceId,
+             childName = child?.name ?: _state.value.childName,
+-            battery = child?.battery,
+-            locked = child?.locked
++            // The single slots below are a projection of this one child, filled from her own keys.
++            apps = _state.value.appsByChild[deviceId].orEmpty(),
++            appsAt = _state.value.appsAtByChild[deviceId] ?: 0L,
++            blockCommands = _state.value.blockCommandsByChild[deviceId].orEmpty(),
++            zoneLat = zone?.lat,
++            zoneLon = zone?.lon,
++            zoneRadiusM = zone?.radiusM ?: 300
+         )
+     }
+ 
+@@ -1036,7 +1207,6 @@ class ParentRepository private constructor(private val app: Context) {
+                 selectedChildId = next,
+                 childDeviceId = next,
+                 childName = remaining.firstOrNull { it.id == next }?.name,
+-                lastPhotoPath = null,
+                 pairCode = null
+             ),
+             kept
+@@ -1061,29 +1231,12 @@ class ParentRepository private constructor(private val app: Context) {
+ 
+ 
+     private fun derived(base: RepoState, events: List<AmEvent>): RepoState {
+-        val location = events.firstOrNull { it.type == "location" }
+-        val status = events.firstOrNull { it.type == "status" }
+-        val photo = events.firstOrNull { it.type == "photo" && it.photoPath != null }
+-        // Only when nothing is selected yet: a child that happens to post must never change which
+-        // child the parent is looking at.
++        // Nothing per-child is written here: every child's battery, location and photo live in her
++        // own ChildView, built from her own events. One slot filled from "the newest event of any
++        // child" is exactly how one child's data ends up under another child's name.
+         val child = events.firstOrNull { it.deviceId.isNotBlank() && it.deviceId != store.deviceId }?.deviceId
+-
+         if (child != null && store.childDeviceId == null) store.childDeviceId = child
+-
+-        val lat = location?.payload.num("lat")
+-        val lon = location?.payload.num("lon")
+-
+-        return base.copy(
+-            childDeviceId = store.childDeviceId,
+-            location = if (lat != null && lon != null) GeoPoint(lat, lon) else base.location,
+-            locationAt = location?.createdAt ?: base.locationAt,
+-            locationAccuracy = location?.payload.num("accuracy") ?: base.locationAccuracy,
+-            battery = status?.payload.int("battery") ?: base.battery,
+-            locked = status?.payload.bool("locked") ?: base.locked,
+-            statusAt = status?.createdAt ?: base.statusAt,
+-            lastPhotoPath = photo?.photoPath ?: base.lastPhotoPath,
+-            lastPhotoAt = photo?.createdAt ?: base.lastPhotoAt
+-        )
++        return base.copy(childDeviceId = store.childDeviceId)
+     }
+ 
+     /**
+@@ -1197,6 +1350,9 @@ class ParentRepository private constructor(private val app: Context) {
+     }
+ 
+     companion object {
++        /** Protection is a small signed GET; a minute is often enough and never hides a real change. */
++        private const val PROTECTION_POLL_MS = 60_000L
++
+         @Volatile
+         private var instance: ParentRepository? = null
+ 
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/RepoState.kt b/parent-app/app/src/main/java/com/amaan/parent/data/RepoState.kt
+index 878953d..906d627 100755
+--- a/parent-app/app/src/main/java/com/amaan/parent/data/RepoState.kt
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/RepoState.kt
+@@ -1,5 +1,8 @@
+ package com.amaan.parent.data
+ 
++/** One child's safe zone: the circle the parent drew for that device alone. */
++data class ChildZone(val lat: Double, val lon: Double, val radiusM: Int)
++
+ /** Everything the screens render. One source of truth for the app. */
+ data class RepoState(
+     val baseUrl: String = "",
+@@ -41,20 +44,27 @@ data class RepoState(
+     val relinkDeviceId: String? = null,
+     val relinkExpiresAt: Long = 0L,
+     val storage: RepoLogic.Storage? = null,
+-    val location: GeoPoint? = null,
+-    val locationAt: Long = 0L,
+-    val locationAccuracy: Double? = null,
+-    val battery: Int? = null,
+-    val locked: Boolean? = null,
+-    val statusAt: Long = 0L,
++    /**
++     * Per-child data, keyed by the child's device id. Nothing here is ever read across children:
++     * every command and every cached answer names the child it belongs to.
++     */
++    val appsByChild: Map<String, List<AppEntry>> = emptyMap(),
++    val appsAtByChild: Map<String, Long> = emptyMap(),
++    val blockCommandsByChild: Map<String, List<BlockCommand>> = emptyMap(),
++    val zones: Map<String, ChildZone> = emptyMap(),
+     val zoneLat: Double? = null,
+     val zoneLon: Double? = null,
+     val zoneRadiusM: Int = 300,
+     val events: List<AmEvent> = emptyList(),
+-    val lastPhotoPath: String? = null,
+-    val lastPhotoAt: Long = 0L,
+     val styleUrl: String = Store.DEFAULT_STYLE,
+     val serviceEnabled: Boolean = true
+ ) {
+     val paired: Boolean get() = childDeviceId != null
++
++    fun zoneFor(childId: String?): ChildZone? = childId?.let { zones[it] }
++
++    fun appsFor(childId: String?): List<AppEntry> = childId?.let { appsByChild[it] }.orEmpty()
++
++    fun blockCommandsFor(childId: String?): List<BlockCommand> =
++        childId?.let { blockCommandsByChild[it] }.orEmpty()
+ }
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/ResetLogic.kt b/parent-app/app/src/main/java/com/amaan/parent/data/ResetLogic.kt
+new file mode 100755
+index 0000000..b280eae
+--- /dev/null
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/ResetLogic.kt
+@@ -0,0 +1,199 @@
++package com.amaan.parent.data
++
++/**
++ * The parent-device reset protocol, as a state machine with no Android and no network in it.
++ *
++ * The old reset wiped the local identity first and asked the relay afterwards, inside a
++ * `runCatching` whose failure was thrown away. Two things went wrong with that: the phone could
++ * generate a brand-new identity while the relay still held the old one (a stranded device that the
++ * household keeps counting), and nothing ever proved the reset had actually finished.
++ *
++ * The rule this file enforces is the opposite: **nothing local is erased until the relay itself has
++ * proved that the old identity is retired.** The proof is a signed call made with the old key that
++ * comes back `403 device_revoked`; a 200 on the revoke route alone is not proof, because a route
++ * that silently no-ops would answer 200 too.
++ *
++ * Everything is persisted before it is attempted ([ResetRecord]), so a phone that dies in the
++ * middle of a reset resumes at the step it stopped on instead of starting over or staying stranded.
++ */
++enum class ResetPhase(val persisted: String) {
++    /** No reset in flight. */
++    IDLE("idle"),
++
++    /** The old identity is written down. Nothing has been erased and nothing is confirmed. */
++    PREPARED("prepared"),
++
++    /** The relay proved the old identity is retired. The local wipe is now allowed. */
++    SERVER_CONFIRMED("confirmed"),
++
++    /** The local identity is new; the relay does not know it yet. */
++    LOCAL_WIPED("wiped"),
++
++    /** The new identity is registered on the relay. */
++    REGISTERED("registered"),
++
++    /** Finished; the record is cleared by the caller. */
++    DONE("done"),
++
++    /** A step was refused. Nothing further happens until the parent asks again. */
++    FAILED("failed");
++
++    companion object {
++        fun of(raw: String?): ResetPhase =
++            values().firstOrNull { it.persisted == raw?.trim() } ?: IDLE
++    }
++}
++
++/** The next thing an attempt must do. */
++enum class ResetStep { NONE, CONTACT_SERVER, WIPE_LOCAL, REGISTER, FINISH, REPORT }
++
++/** One reset attempt's whole state. Persisted before each step, never derived on the fly. */
++data class ResetRecord(
++    val phase: ResetPhase = ResetPhase.IDLE,
++    /** The identity being retired. Kept until the reset is finished so a resume can prove it. */
++    val oldDeviceId: String = "",
++    /** The household the old identity belonged to; a new household means the children are lost. */
++    val oldHouseholdId: String = "",
++    val startedAt: Long = 0L,
++    val attempts: Int = 0,
++    val lastError: String? = null,
++    /** The relay gave the new identity a different household, so the children must be paired again. */
++    val needsRepair: Boolean = false
++) {
++    /** True while a reset is unfinished. A resume runs exactly when this is true. */
++    val active: Boolean get() = phase != ResetPhase.IDLE && phase != ResetPhase.DONE
++}
++
++/** What happened since the last step. The repository turns relay answers into these. */
++sealed class ResetEvent {
++    /** The relay accepted the retirement request (it did not prove it yet). */
++    object RevokeAccepted : ResetEvent()
++
++    /** The relay refused: wrong device, wrong household, revoked key, server error. */
++    data class RevokeRejected(val code: Int, val detail: String) : ResetEvent()
++
++    /** The request never reached the relay, or the answer never came back. */
++    object NetworkFailure : ResetEvent()
++
++    /** A signed call with the old key answered 403 device_revoked: the identity is retired. */
++    object RevokedProof : ResetEvent()
++
++    /** A signed call with the old key still worked: the retirement did not take effect. */
++    object StillActive : ResetEvent()
++
++    object LocalWiped : ResetEvent()
++
++    object Registered : ResetEvent()
++
++    data class RegisterFailed(val code: Int, val detail: String) : ResetEvent()
++}
++
++object ResetLogic {
++
++    /** After this many refusals the app stops retrying on its own and says so. */
++    const val MAX_ATTEMPTS = 3
++
++    /**
++     * A reset record older than this is stale enough that the relay may have changed underneath it
++     * (a deleted household, a new key). It is still resumed, but the caller must re-verify rather
++     * than trusting the stored phase.
++     */
++    const val STALE_AFTER_MS = 10 * 60 * 1000L
++
++    /** The local wipe is allowed on exactly one phase, and only that one. */
++    fun mayWipeLocal(phase: ResetPhase): Boolean = phase == ResetPhase.SERVER_CONFIRMED
++
++    fun nextStep(record: ResetRecord): ResetStep = when (record.phase) {
++        ResetPhase.IDLE -> ResetStep.CONTACT_SERVER
++        ResetPhase.PREPARED -> if (record.attempts >= MAX_ATTEMPTS) ResetStep.REPORT else ResetStep.CONTACT_SERVER
++        ResetPhase.FAILED -> if (record.attempts >= MAX_ATTEMPTS) ResetStep.REPORT else ResetStep.CONTACT_SERVER
++        ResetPhase.SERVER_CONFIRMED -> ResetStep.WIPE_LOCAL
++        ResetPhase.LOCAL_WIPED -> ResetStep.REGISTER
++        ResetPhase.REGISTERED -> ResetStep.FINISH
++        ResetPhase.DONE -> ResetStep.NONE
++    }
++
++    fun isStale(record: ResetRecord, nowMs: Long): Boolean =
++        record.startedAt > 0L && nowMs - record.startedAt > STALE_AFTER_MS
++
++    /**
++     * The one transition table. Every branch keeps the invariant above: [ResetPhase.LOCAL_WIPED]
++     * and later are unreachable without a [ResetEvent.RevokedProof] first.
++     */
++    fun advance(record: ResetRecord, event: ResetEvent, nowMs: Long): ResetRecord = when (event) {
++        is ResetEvent.RevokeAccepted ->
++            if (record.phase == ResetPhase.PREPARED || record.phase == ResetPhase.FAILED) {
++                record.copy(phase = ResetPhase.PREPARED, attempts = record.attempts + 1, lastError = null)
++            } else record
++
++        is ResetEvent.NetworkFailure ->
++            if (record.phase == ResetPhase.PREPARED || record.phase == ResetPhase.FAILED) {
++                record.copy(
++                    phase = ResetPhase.PREPARED,
++                    attempts = record.attempts + 1,
++                    lastError = "مفيش اتصال بالخادم وقت إعادة الضبط. التسجيل المحلي زي ما هو."
++                )
++            } else record
++
++        is ResetEvent.RevokeRejected ->
++            if (record.phase == ResetPhase.PREPARED || record.phase == ResetPhase.FAILED) {
++                record.copy(
++                    phase = ResetPhase.FAILED,
++                    attempts = record.attempts + 1,
++                    lastError = "الخادم رفض إعادة الضبط (${event.code} ${event.detail}). التسجيل المحلي زي ما هو."
++                )
++            } else record
++
++        is ResetEvent.RevokedProof ->
++            if (record.phase == ResetPhase.PREPARED || record.phase == ResetPhase.FAILED) {
++                record.copy(phase = ResetPhase.SERVER_CONFIRMED, lastError = null)
++            } else record
++
++        is ResetEvent.StillActive ->
++            if (record.phase == ResetPhase.PREPARED || record.phase == ResetPhase.FAILED) {
++                record.copy(
++                    phase = ResetPhase.FAILED,
++                    attempts = record.attempts + 1,
++                    lastError = "الخادم لسه بيقبل هوية الجهاز القديمة، فما اتمسحش حاجة محليًا."
++                )
++            } else record
++
++        is ResetEvent.LocalWiped ->
++            if (mayWipeLocal(record.phase)) record.copy(phase = ResetPhase.LOCAL_WIPED) else record
++
++        is ResetEvent.Registered ->
++            if (record.phase == ResetPhase.LOCAL_WIPED) record.copy(phase = ResetPhase.REGISTERED, lastError = null)
++            else record
++
++        is ResetEvent.RegisterFailed ->
++            if (record.phase == ResetPhase.LOCAL_WIPED) {
++                record.copy(
++                    phase = ResetPhase.LOCAL_WIPED,
++                    attempts = record.attempts + 1,
++                    lastError = "الهوية الجديدة ما اتسجلتش على الخادم (${event.code} ${event.detail}). جرّب تاني."
++                )
++            } else record
++    }
++
++    /** The new household differs from the old one: the children are still on the old household. */
++    fun needsRepair(oldHouseholdId: String, newHouseholdId: String): Boolean =
++        oldHouseholdId.isNotBlank() && newHouseholdId.isNotBlank() && oldHouseholdId != newHouseholdId
++
++    /** What the parent reads when a step stops the reset. */
++    fun blockedMessage(record: ResetRecord): String = when {
++        record.attempts >= MAX_ATTEMPTS ->
++            "إعادة الضبط وقفت بعد ${record.attempts} محاولات. التسجيل المحلي زي ما هو. " +
++                (record.lastError ?: "")
++        record.phase == ResetPhase.FAILED -> record.lastError
++            ?: "إعادة الضبط ما كملتش. التسجيل المحلي زي ما هو."
++        else -> record.lastError ?: "إعادة الضبط ما كملتش."
++    }
++
++    /** The line the settings screen shows once the reset is finished. */
++    fun doneMessage(record: ResetRecord): String = if (record.needsRepair) {
++        "الجهاز اتعاد ضبطه بهوية جديدة، والخادم حطه في أسرة جديدة. " +
++            "أجهزة الأبناء لسه في الأسرة القديمة، فمحتاج تربطهم من جديد بكود ربط."
++    } else {
++        "الجهاز اتعاد ضبطه بهوية جديدة ورجع لنفس الأسرة. الأجهزة المربوطة زي ما هي."
++    }
++}
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/Store.kt b/parent-app/app/src/main/java/com/amaan/parent/data/Store.kt
+index 5ef0f43..724ad60 100755
+--- a/parent-app/app/src/main/java/com/amaan/parent/data/Store.kt
++++ b/parent-app/app/src/main/java/com/amaan/parent/data/Store.kt
+@@ -123,6 +123,45 @@ class Store(context: Context) {
+         get() = p.getString(KEY_EVENTS, null)
+         set(value) = p.edit().putString(KEY_EVENTS, value).apply()
+ 
++    /** The safe zone of every child, keyed by device id. See [ChildZones]. */
++    var zones: String?
++        get() = p.getString(KEY_ZONES, null)
++        set(value) = p.edit().putString(KEY_ZONES, value).apply()
++
++    /** The household the relay put this device in. A reset that changes it means the children are gone. */
++    var householdId: String
++        get() = p.getString(KEY_HOUSEHOLD, "") ?: ""
++        set(value) = p.edit().putString(KEY_HOUSEHOLD, value).apply()
++
++    /** False until the first protection answer has set the notification cursor; see refreshProtection. */
++    var protectionAlertsInitialized: Boolean
++        get() = p.getBoolean(KEY_PROTECTION_INITIALIZED, false)
++        set(value) = p.edit().putBoolean(KEY_PROTECTION_INITIALIZED, value).apply()
++
++    /**
++     * The unfinished reset, if any. Written before every step so a phone that dies mid-reset resumes
++     * where it stopped instead of starting over or staying stranded on the relay.
++     */
++    var resetRecord: ResetRecord
++        get() = ResetRecord(
++            phase = ResetPhase.of(p.getString(KEY_RESET_PHASE, null)),
++            oldDeviceId = p.getString(KEY_RESET_OLD_DEVICE, "") ?: "",
++            oldHouseholdId = p.getString(KEY_RESET_OLD_HOUSEHOLD, "") ?: "",
++            startedAt = p.getLong(KEY_RESET_STARTED, 0L),
++            attempts = p.getInt(KEY_RESET_ATTEMPTS, 0),
++            lastError = p.getString(KEY_RESET_ERROR, null),
++            needsRepair = p.getBoolean(KEY_RESET_REPAIR, false)
++        )
++        set(value) = p.edit()
++            .putString(KEY_RESET_PHASE, value.phase.persisted)
++            .putString(KEY_RESET_OLD_DEVICE, value.oldDeviceId)
++            .putString(KEY_RESET_OLD_HOUSEHOLD, value.oldHouseholdId)
++            .putLong(KEY_RESET_STARTED, value.startedAt)
++            .putInt(KEY_RESET_ATTEMPTS, value.attempts)
++            .putString(KEY_RESET_ERROR, value.lastError)
++            .putBoolean(KEY_RESET_REPAIR, value.needsRepair)
++            .apply()
++
+     fun clearPairing() {
+         p.edit()
+             .putString(KEY_CHILD_ID, null)
+@@ -164,5 +203,15 @@ class Store(context: Context) {
+         private const val KEY_LOCK_UNLOCKED_AT = "lock_unlocked_at"
+         private const val KEY_STYLE = "style_url"
+         private const val KEY_EVENTS = "events_cache"
++        private const val KEY_ZONES = "child_zones"
++        private const val KEY_HOUSEHOLD = "household_id"
++        private const val KEY_PROTECTION_INITIALIZED = "protection_alerts_initialized"
++        private const val KEY_RESET_PHASE = "reset_phase"
++        private const val KEY_RESET_OLD_DEVICE = "reset_old_device"
++        private const val KEY_RESET_OLD_HOUSEHOLD = "reset_old_household"
++        private const val KEY_RESET_STARTED = "reset_started"
++        private const val KEY_RESET_ATTEMPTS = "reset_attempts"
++        private const val KEY_RESET_ERROR = "reset_error"
++        private const val KEY_RESET_REPAIR = "reset_needs_repair"
+     }
+ }
 diff --git a/parent-app/app/src/main/java/com/amaan/parent/data/SupportLinks.kt b/parent-app/app/src/main/java/com/amaan/parent/data/SupportLinks.kt
 new file mode 100644
 index 0000000..2df702a
@@ -625,6 +1796,55 @@ index 0000000..2c07c5e
 +        }
 +    }
 +}
+diff --git a/parent-app/app/src/main/java/com/amaan/parent/net/AmaanApi.kt b/parent-app/app/src/main/java/com/amaan/parent/net/AmaanApi.kt
+index d0aa4a2..30b352e 100755
+--- a/parent-app/app/src/main/java/com/amaan/parent/net/AmaanApi.kt
++++ b/parent-app/app/src/main/java/com/amaan/parent/net/AmaanApi.kt
+@@ -107,11 +107,14 @@ class AmaanApi(private val store: Store) {
+     /** Present once the relay exposes it; a 404 just means we fall back to the first event. */
+     fun household(): Res = call("GET", "/v1/household")
+ 
+-    fun command(type: String, payload: JSONObject?): Res {
+-        // The relay no longer assumes one child per household: every command names its target.
+-        val child = store.childDeviceId
+-        if (child.isNullOrBlank()) return Res(409, null, "no child device known yet")
+-        return sendSignedCommand(type, child, payload)
++    /**
++     * A command for exactly one child. The target is a parameter, never a stored "current child":
++     * a command addressed to whoever happens to be selected is how a child's phone gets an order
++     * meant for her sibling.
++     */
++    fun command(deviceId: String, type: String, payload: JSONObject?): Res {
++        if (deviceId.isBlank()) return Res(409, null, "no child device known yet")
++        return sendSignedCommand(type, deviceId, payload)
+     }
+ 
+     /**
+@@ -145,11 +148,24 @@ class AmaanApi(private val store: Store) {
+         return call("POST", "/v1/command", body.toString().toByteArray(Charsets.UTF_8))
+     }
+ 
++    /** Revokes a CHILD device. The relay answers not_a_child_device for any other target. */
+     fun revoke(deviceId: String): Res {
+         val body = JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8)
+         return call("POST", "/v1/device/revoke", body)
+     }
+ 
++    /**
++     * The parent retiring its own identity in place: the relay revokes the old key and puts the new
++     * device in the same household in one step. 404 means the relay does not have the route yet.
++     */
++    fun rotateDevice(): Res = call("POST", "/v1/device/rotate", "{}".toByteArray())
++
++    /** The compat route, which does accept a device revoking itself. Used only as the fallback. */
++    fun revokeSelf(deviceId: String): Res {
++        val body = JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8)
++        return call("POST", "/v1/revoke", body)
++    }
++
+     /** The paired child as the relay sees it: battery, locked screen, last seen. */
+     fun children(): Res = call("GET", "/v1/children")
+ 
 diff --git a/parent-app/app/src/main/java/com/amaan/parent/ui/HelpScreen.kt b/parent-app/app/src/main/java/com/amaan/parent/ui/HelpScreen.kt
 new file mode 100644
 index 0000000..a53ef9c
@@ -808,10 +2028,79 @@ index 0000000..a53ef9c
 +    }
 +}
 diff --git a/parent-app/app/src/main/java/com/amaan/parent/ui/MainActivity.kt b/parent-app/app/src/main/java/com/amaan/parent/ui/MainActivity.kt
-index 4f34366..1eb75bc 100755
+index 4f34366..8de6a77 100755
 --- a/parent-app/app/src/main/java/com/amaan/parent/ui/MainActivity.kt
 +++ b/parent-app/app/src/main/java/com/amaan/parent/ui/MainActivity.kt
-@@ -317,6 +317,7 @@ fun RootScreen(repo: ParentRepository) {
+@@ -174,7 +174,10 @@ fun RootScreen(repo: ParentRepository) {
+     }
+ 
+     val kids = ChildViews.all(state.children, state.events, state.deviceId)
++
+     val selected = kids.firstOrNull { it.id == state.selectedChildId } ?: kids.firstOrNull()
++    // The child every command on this screen is addressed to: the one being shown, by id.
++    val shownChildId = (kids.firstOrNull { it.id == state.selectedChildId } ?: selected)?.id.orEmpty()
+ 
+     // Nothing of the household is drawn while the app is locked: not the map, not the tabs, not the
+     // child's name. The sync above keeps running, so notifications still arrive.
+@@ -225,9 +228,13 @@ fun RootScreen(repo: ParentRepository) {
+                 route == "child" -> ChildDetailScreen(
+                     state = state,
+                     child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
+-                    onCommand = { type -> scope.launch { repo.sendCommand(type) } },
+-                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
+-                    onClearZone = { scope.launch { repo.clearZone() } },
++                    onCommand = { type ->
++                        scope.launch { repo.sendCommand(shownChildId, type) }
++                    },
++                    onSetZone = { lat, lon, radius ->
++                        scope.launch { repo.setZone(shownChildId, lat, lon, radius) }
++                    },
++                    onClearZone = { scope.launch { repo.clearZone(shownChildId) } },
+                     onUnpair = { scope.launch { repo.unpair() } },
+                     onOpenPhoto = { path ->
+                         photoPath = path
+@@ -236,8 +243,8 @@ fun RootScreen(repo: ParentRepository) {
+                     onOpenBlock = {
+                         route = "block"
+                         scope.launch {
+-                            repo.refreshApps()
+-                            repo.refreshBlockCommands()
++                            repo.refreshApps(shownChildId)
++                            repo.refreshBlockCommands(shownChildId)
+                         }
+                     },
+                     onBack = { route = "main" }
+@@ -246,8 +253,10 @@ fun RootScreen(repo: ParentRepository) {
+                 route == "map" -> MapScreen(
+                     state = state,
+                     child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
+-                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
+-                    onClearZone = { scope.launch { repo.clearZone() } }
++                    onSetZone = { lat, lon, radius ->
++                        scope.launch { repo.setZone(shownChildId, lat, lon, radius) }
++                    },
++                    onClearZone = { scope.launch { repo.clearZone(shownChildId) } }
+                 )
+ 
+                 route == "children" -> ChildrenTab(
+@@ -283,12 +292,12 @@ fun RootScreen(repo: ParentRepository) {
+                     onBack = { route = "child" },
+                     onRefresh = {
+                         scope.launch {
+-                            repo.refreshApps()
+-                            repo.refreshBlockCommands()
++                            repo.refreshApps(shownChildId)
++                            repo.refreshBlockCommands(shownChildId)
+                         }
+                     },
+-                    onBlock = { pkg, minutes -> scope.launch { repo.blockApp(pkg, minutes) } },
+-                    onUnblock = { pkg -> scope.launch { repo.unblockApp(pkg) } }
++                    onBlock = { pkg, minutes -> scope.launch { repo.blockApp(shownChildId, pkg, minutes) } },
++                    onUnblock = { pkg -> scope.launch { repo.unblockApp(shownChildId, pkg) } }
+                 )
+ 
+                 route == "protection" -> ProtectionScreen(
+@@ -317,6 +326,7 @@ fun RootScreen(repo: ParentRepository) {
                          route = "protection"
                          scope.launch { repo.refreshProtection() }
                      },
@@ -819,7 +2108,7 @@ index 4f34366..1eb75bc 100755
                      lockEnabled = repo.store.lockEnabled,
                      onLockToggle = { enabled ->
                          repo.store.lockEnabled = enabled
-@@ -324,6 +325,8 @@ fun RootScreen(repo: ParentRepository) {
+@@ -324,6 +334,8 @@ fun RootScreen(repo: ParentRepository) {
                      }
                  )
  
@@ -929,11 +2218,20 @@ index 0000000..283c61c
 +    }
 +}
 diff --git a/parent-app/app/src/test/java/com/amaan/parent/data/BlockLogicTest.kt b/parent-app/app/src/test/java/com/amaan/parent/data/BlockLogicTest.kt
-index 90012db..cdb0978 100755
+index 90012db..2d0c8c4 100755
 --- a/parent-app/app/src/test/java/com/amaan/parent/data/BlockLogicTest.kt
 +++ b/parent-app/app/src/test/java/com/amaan/parent/data/BlockLogicTest.kt
-@@ -233,7 +233,15 @@ class BlockLogicTest {
+@@ -231,9 +231,24 @@ class BlockLogicTest {
+         assertTrue(BlockLogic.notice(cmd("c1", BlockState.CANCELLED), "سارة") == null)
+     }
  
++    @Test
++    fun theActiveNoticeNamesTheAppByItsVisibleLabel() {
++        val notice = BlockLogic.notice(cmd("c1", BlockState.ACTIVE), "سارة")!!
++        assertTrue(notice.text.contains("WhatsApp"))
++        assertTrue(!notice.text.contains("com.whatsapp"))
++    }
++
      @Test
      fun aCommandWithNoLabelFallsBackToItsPackage() {
 +        // The app name lives in the notice title for an active block and in the body for the
@@ -949,6 +2247,225 @@ index 90012db..cdb0978 100755
 +        assertTrue(blank.title.contains("com.whatsapp") || blank.text.contains("com.whatsapp"))
      }
  }
+diff --git a/parent-app/app/src/test/java/com/amaan/parent/data/ChildScopeTest.kt b/parent-app/app/src/test/java/com/amaan/parent/data/ChildScopeTest.kt
+new file mode 100755
+index 0000000..7145200
+--- /dev/null
++++ b/parent-app/app/src/test/java/com/amaan/parent/data/ChildScopeTest.kt
+@@ -0,0 +1,46 @@
++package com.amaan.parent.data
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** One child's data never answers for another child. */
++class ChildScopeTest {
++
++    private val state = RepoState(
++        appsByChild = mapOf("a" to listOf(AppEntry("com.a", "A")), "b" to listOf(AppEntry("com.b", "B"))),
++        blockCommandsByChild = mapOf("a" to emptyList(), "b" to emptyList()),
++        zones = mapOf("a" to ChildZone(30.0, 31.0, 300))
++    )
++
++    @Test
++    fun appsAndZonesAreAnsweredPerChild() {
++        assertEquals(listOf("com.a"), state.appsFor("a").map { it.packageName })
++        assertEquals(listOf("com.b"), state.appsFor("b").map { it.packageName })
++        assertTrue(state.appsFor("c").isEmpty())
++        assertTrue(state.appsFor(null).isEmpty())
++        assertEquals(ChildZone(30.0, 31.0, 300), state.zoneFor("a"))
++        assertEquals(null, state.zoneFor("b"))
++        assertEquals(null, state.zoneFor(null))
++    }
++
++    @Test
++    fun aZoneMapSurvivesBeingStoredAndReadBack() {
++        val zones = mapOf(
++            "a" to ChildZone(30.123456, 31.654321, 500),
++            "b" to ChildZone(-33.8, 151.2, 150)
++        )
++        val back = ChildZones.decode(ChildZones.encode(zones))
++        assertEquals(zones, back)
++    }
++
++    @Test
++    fun aBrokenStoredValueIsEmptyNotAGuess() {
++        assertTrue(ChildZones.decode(null).isEmpty())
++        assertTrue(ChildZones.decode("").isEmpty())
++        assertTrue(ChildZones.decode("not json").isEmpty())
++        assertTrue(ChildZones.decode("""{"a":{"lon":31.0}}""").isEmpty())
++        assertTrue(ChildZones.decode("""{"a":{"lat":"x","lon":"y"}}""").isEmpty())
++        assertEquals(300, ChildZones.decode("""{"a":{"lat":30.0,"lon":31.0}}""")["a"]?.radiusM)
++    }
++}
+diff --git a/parent-app/app/src/test/java/com/amaan/parent/data/EventCursorTest.kt b/parent-app/app/src/test/java/com/amaan/parent/data/EventCursorTest.kt
+new file mode 100755
+index 0000000..9dad9dc
+--- /dev/null
++++ b/parent-app/app/src/test/java/com/amaan/parent/data/EventCursorTest.kt
+@@ -0,0 +1,31 @@
++package com.amaan.parent.data
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class EventCursorTest {
++
++    @Test
++    fun aSecondsCursorIsConvertedOnce() {
++        assertEquals(1_797_637_124_000L, EventCursor.toRelayMillis(1_797_637_124L))
++        assertEquals(1_797_637_124_000L, EventCursor.toRelayMillis(1_797_637_124_000L))
++        assertEquals(0L, EventCursor.toRelayMillis(0L))
++        assertEquals(0L, EventCursor.toRelayMillis(-5L))
++    }
++
++    @Test
++    fun theWindowIsTwoSecondsInTheRelayUnit() {
++        assertEquals(1_797_637_122_000L, EventCursor.windowStart(1_797_637_124_000L))
++        assertEquals(1_797_637_122_000L, EventCursor.windowStart(1_797_637_124L))
++        // 1000 is a valid epoch in seconds (1970), so it converts to 1,000,000 ms and loses the window.
++        assertEquals(998_000L, EventCursor.windowStart(1_000L))
++        assertEquals(0L, EventCursor.windowStart(0L))
++    }
++
++    @Test
++    fun theCursorNeverGoesBackwardsAndStaysInMilliseconds() {
++        assertEquals(1_797_637_124_000L, EventCursor.nextCursor(1_797_637_124_000L, 1_797_637_124L))
++        assertEquals(1_797_637_130_000L, EventCursor.nextCursor(1_797_637_130_000L, 1_797_637_124_000L))
++        assertEquals(1_797_637_124_000L, EventCursor.nextCursor(0L, 1_797_637_124_000L))
++    }
++}
+diff --git a/parent-app/app/src/test/java/com/amaan/parent/data/ResetLogicTest.kt b/parent-app/app/src/test/java/com/amaan/parent/data/ResetLogicTest.kt
+new file mode 100755
+index 0000000..9ae5fe8
+--- /dev/null
++++ b/parent-app/app/src/test/java/com/amaan/parent/data/ResetLogicTest.kt
+@@ -0,0 +1,124 @@
++package com.amaan.parent.data
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ResetLogicTest {
++
++    private fun prepared() = ResetRecord(
++        phase = ResetPhase.PREPARED,
++        oldDeviceId = "old-device",
++        oldHouseholdId = "hh-old",
++        startedAt = 1000L
++    )
++
++    @Test
++    fun localWipeIsAllowedOnlyAfterTheRelayProvedTheOldIdentityIsGone() {
++        assertFalse(ResetLogic.mayWipeLocal(ResetPhase.IDLE))
++        assertFalse(ResetLogic.mayWipeLocal(ResetPhase.PREPARED))
++        assertFalse(ResetLogic.mayWipeLocal(ResetPhase.FAILED))
++        assertFalse(ResetLogic.mayWipeLocal(ResetPhase.LOCAL_WIPED))
++        assertTrue(ResetLogic.mayWipeLocal(ResetPhase.SERVER_CONFIRMED))
++    }
++
++    @Test
++    fun aFailedStepNeverWipesAndKeepsTheOldIdentity() {
++        val afterNetwork = ResetLogic.advance(prepared(), ResetEvent.NetworkFailure, 2000L)
++        assertEquals(ResetPhase.PREPARED, afterNetwork.phase)
++        assertEquals("old-device", afterNetwork.oldDeviceId)
++        assertEquals(1, afterNetwork.attempts)
++
++        val afterRefusal = ResetLogic.advance(prepared(), ResetEvent.RevokeRejected(400, "not_a_child_device"), 2000L)
++        assertEquals(ResetPhase.FAILED, afterRefusal.phase)
++        assertFalse(ResetLogic.mayWipeLocal(afterRefusal.phase))
++        assertEquals("old-device", afterRefusal.oldDeviceId)
++    }
++
++    @Test
++    fun aStillActiveIdentityIsNotTreatedAsRevoked() {
++        val record = ResetLogic.advance(prepared(), ResetEvent.StillActive, 2000L)
++        assertEquals(ResetPhase.FAILED, record.phase)
++        assertFalse(ResetLogic.mayWipeLocal(record.phase))
++    }
++
++    @Test
++    fun aWipeBeforeProofIsIgnored() {
++        val record = ResetLogic.advance(prepared(), ResetEvent.LocalWiped, 2000L)
++        assertEquals(ResetPhase.PREPARED, record.phase)
++        assertFalse(ResetLogic.mayWipeLocal(record.phase))
++    }
++
++    @Test
++    fun theHappyPathRunsInOrder() {
++        var record = prepared()
++        record = ResetLogic.advance(record, ResetEvent.RevokeAccepted, 2000L)
++        assertEquals(ResetPhase.PREPARED, record.phase)
++        assertEquals(ResetStep.CONTACT_SERVER, ResetLogic.nextStep(record))
++
++        record = ResetLogic.advance(record, ResetEvent.RevokedProof, 3000L)
++        assertEquals(ResetPhase.SERVER_CONFIRMED, record.phase)
++        assertEquals(ResetStep.WIPE_LOCAL, ResetLogic.nextStep(record))
++
++        record = ResetLogic.advance(record, ResetEvent.LocalWiped, 4000L)
++        assertEquals(ResetPhase.LOCAL_WIPED, record.phase)
++        assertEquals(ResetStep.REGISTER, ResetLogic.nextStep(record))
++
++        record = ResetLogic.advance(record, ResetEvent.Registered, 5000L)
++        assertEquals(ResetPhase.REGISTERED, record.phase)
++        assertEquals(ResetStep.FINISH, ResetLogic.nextStep(record))
++    }
++
++    @Test
++    fun aResumeAfterTheWipeStartsAtRegisterNotAtTheServerStep() {
++        val record = ResetLogic.advance(
++            ResetLogic.advance(prepared(), ResetEvent.RevokedProof, 2000L),
++            ResetEvent.LocalWiped,
++            3000L
++        )
++        assertEquals(ResetStep.REGISTER, ResetLogic.nextStep(record))
++        assertTrue(record.active)
++    }
++
++    @Test
++    fun aFailedRegistrationStaysOnTheWipedStepAndCanBeRetried() {
++        val record = ResetLogic.advance(
++            ResetLogic.advance(prepared(), ResetEvent.RevokedProof, 2000L),
++            ResetEvent.LocalWiped,
++            3000L
++        )
++        val failed = ResetLogic.advance(record, ResetEvent.RegisterFailed(500, "server_error"), 4000L)
++        assertEquals(ResetPhase.LOCAL_WIPED, failed.phase)
++        assertEquals(ResetStep.REGISTER, ResetLogic.nextStep(failed))
++        assertEquals(1, failed.attempts)
++    }
++
++    @Test
++    fun refusalsStopAtTheAttemptLimit() {
++        var record = prepared()
++        repeat(ResetLogic.MAX_ATTEMPTS) {
++            record = ResetLogic.advance(record, ResetEvent.NetworkFailure, 2000L)
++        }
++        assertEquals(ResetStep.REPORT, ResetLogic.nextStep(record))
++        assertFalse(ResetLogic.mayWipeLocal(record.phase))
++        assertTrue(ResetLogic.blockedMessage(record).isNotBlank())
++    }
++
++    @Test
++    fun aNewHouseholdMeansTheChildrenMustBePairedAgain() {
++        assertTrue(ResetLogic.needsRepair("hh-old", "hh-new"))
++        assertFalse(ResetLogic.needsRepair("hh-old", "hh-old"))
++        assertFalse(ResetLogic.needsRepair("", "hh-new"))
++        val message = ResetLogic.doneMessage(prepared().copy(needsRepair = true))
++        assertTrue(message.contains("ربط"))
++        assertTrue(ResetLogic.doneMessage(prepared()).contains("نفس الأسرة"))
++    }
++
++    @Test
++    fun aRecordFromTheFutureIsNotStaleButAnOldOneIs() {
++        assertFalse(ResetLogic.isStale(prepared(), 1000L + 60_000L))
++        assertTrue(ResetLogic.isStale(prepared(), 1000L + ResetLogic.STALE_AFTER_MS + 1L))
++        assertFalse(ResetLogic.isStale(ResetRecord(), 9_999_999L))
++    }
++}
 diff --git a/parent-app/app/src/test/java/com/amaan/parent/ui/PhotoViewerScreenshotTest.kt b/parent-app/app/src/test/java/com/amaan/parent/ui/PhotoViewerScreenshotTest.kt
 index 6d8d9fc..d31c62c 100755
 --- a/parent-app/app/src/test/java/com/amaan/parent/ui/PhotoViewerScreenshotTest.kt

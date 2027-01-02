@@ -232,6 +232,13 @@ class BlockLogicTest {
     }
 
     @Test
+    fun theActiveNoticeNamesTheAppByItsVisibleLabel() {
+        val notice = BlockLogic.notice(cmd("c1", BlockState.ACTIVE), "سارة")!!
+        assertTrue(notice.text.contains("WhatsApp"))
+        assertTrue(!notice.text.contains("com.whatsapp"))
+    }
+
+    @Test
     fun aCommandWithNoLabelFallsBackToItsPackage() {
         // The app name lives in the notice title for an active block and in the body for the
         // received/failed states, so the fallback is asserted where the notice actually names it.

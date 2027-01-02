@@ -42,6 +42,7 @@ class ParentRepository private constructor(private val app: Context) {
     private var initialLoadDone = false
     private var commandsLoaded = false
     private var lastHouseholdTry = 0L
+    private var lastProtectionTry = 0L
     private var lastChildrenTry = 0L
     private var lastStorageTry = 0L
     private var lastCommandsTry = 0L
@@ -61,10 +62,16 @@ class ParentRepository private constructor(private val app: Context) {
                 styleUrl = store.styleUrl,
                 serviceEnabled = store.serviceEnabled,
                 knownNames = namesFrom(store.knownNames),
+                zones = ChildZones.decode(store.zones),
                 events = cached
             ),
             cached
         )
+    }
+
+    init {
+        // A reset that was interrupted resumes at the step it stopped on.
+        if (store.resetRecord.active) scope.launch { resetDevice() }
     }
 
     /* ------------------------------------------------------------ lifecycle */
@@ -91,11 +98,26 @@ class ParentRepository private constructor(private val app: Context) {
             pollJob = scope.launch {
                 while (isActive) {
                     refresh()
+                    // The protection state has its own clock, on purpose: the dashboard's state comes
+                    // from the relay, so a broken event feed must not freeze it on an old answer.
+                    val now = System.currentTimeMillis()
+                    if (now - lastProtectionTry > PROTECTION_POLL_MS) {
+                        lastProtectionTry = now
+                        val protectionResult = runCatching { refreshProtection() }.getOrNull()
+                        // A protection read that failed shows up as a stale state in the section, not
+                        // as a sync error: the event feed may be perfectly healthy.
+                        if (protectionResult?.isFailure == true && _state.value.sync.ok == true) {
+                            _state.value = _state.value.copy(error = null)
+                        }
+                    }
                     delay(15_000L)
                 }
             }
         }
     }
+
+    /** The child the screen is showing right now; the projection, never a command target. */
+    private fun selectedChild(): String? = _state.value.selectedChildId ?: store.childDeviceId
 
     private fun stopSync() {
         socket?.stop()
@@ -164,6 +186,8 @@ class ParentRepository private constructor(private val app: Context) {
             when (res.code) {
                 201, 409 -> {
                     store.registered = true
+                    val household = res.json?.optString("household_id").orEmpty()
+                    if (household.isNotBlank()) store.householdId = household
                     refreshFromStore()
                     _state.value = _state.value.copy(message = "الجهاز اتسجل. المفتاح جوه Keystore.")
                     startSync()
@@ -243,13 +267,18 @@ class ParentRepository private constructor(private val app: Context) {
 
     /* -------------------------------------------------------------- commands */
 
-    suspend fun sendCommand(type: String, payload: JSONObject? = null): Result<Unit> =
+    /**
+     * Sends one command to one child. [deviceId] is always the child the screen is about, so a
+     * command can never be delivered to a sibling because the selection moved on.
+     */
+    suspend fun sendCommand(deviceId: String, type: String, payload: JSONObject? = null): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (!store.registered) {
                 return@withContext fail("سجل الجهاز الأول")
             }
             try {
-                val res = api.command(type, payload)
+                if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+                val res = api.command(deviceId, type, payload)
                 when {
                     res.ok -> {
                         _state.value = _state.value.copy(message = "الأمر اتبعت ✓")
@@ -270,27 +299,48 @@ class ParentRepository private constructor(private val app: Context) {
             }
         }
 
-    suspend fun setZone(lat: Double, lon: Double, radiusM: Int): Result<Unit> {
+    suspend fun setZone(deviceId: String, lat: Double, lon: Double, radiusM: Int): Result<Unit> {
+        if (deviceId.isBlank()) return fail("مفيش جهاز طفل محدد")
         val payload = JSONObject()
             .put("lat", lat)
             .put("lon", lon)
             .put("radius_m", radiusM)
-        val result = sendCommand("set_zone", payload)
+        val result = sendCommand(deviceId, "set_zone", payload)
         if (result.isSuccess) {
-            store.zoneLat = lat
-            store.zoneLon = lon
-            store.zoneRadiusM = radiusM
-            _state.value = _state.value.copy(zoneLat = lat, zoneLon = lon, zoneRadiusM = radiusM)
+            val selected = deviceId == selectedChild()
+            if (selected) {
+                // The single zone fields describe the selected child only; another child's zone
+                // is never shown under her name.
+                store.zoneLat = lat
+                store.zoneLon = lon
+                store.zoneRadiusM = radiusM
+            }
+            _state.value = _state.value.copy(
+                zones = _state.value.zones + (deviceId to ChildZone(lat, lon, radiusM)),
+                zoneLat = if (selected) lat else _state.value.zoneLat,
+                zoneLon = if (selected) lon else _state.value.zoneLon,
+                zoneRadiusM = if (selected) radiusM else _state.value.zoneRadiusM
+            )
+            store.zones = ChildZones.encode(_state.value.zones)
         }
         return result
     }
 
-    suspend fun clearZone(): Result<Unit> {
-        val result = sendCommand("clear_zone", null)
+    suspend fun clearZone(deviceId: String): Result<Unit> {
+        if (deviceId.isBlank()) return fail("مفيش جهاز طفل محدد")
+        val result = sendCommand(deviceId, "clear_zone", null)
         if (result.isSuccess) {
-            store.zoneLat = Double.NaN
-            store.zoneLon = Double.NaN
-            _state.value = _state.value.copy(zoneLat = null, zoneLon = null)
+            val selected = deviceId == selectedChild()
+            if (selected) {
+                store.zoneLat = Double.NaN
+                store.zoneLon = Double.NaN
+            }
+            _state.value = _state.value.copy(
+                zones = _state.value.zones - deviceId,
+                zoneLat = if (selected) null else _state.value.zoneLat,
+                zoneLon = if (selected) null else _state.value.zoneLon
+            )
+            store.zones = ChildZones.encode(_state.value.zones)
         }
         return result
     }
@@ -336,24 +386,129 @@ class ParentRepository private constructor(private val app: Context) {
      * Full reset: revoke this device on the relay, then come back with a fresh device id and
      * the same Keystore key.
      */
+    /**
+     * Full reset of this parent device.
+     *
+     * The order is the whole point (see [ResetLogic]): the relay retires the old identity first and
+     * proves it, and only then does this phone erase anything. If any step is refused or the network
+     * is gone, the local registration stays exactly as it was and the record says why. If the phone
+     * dies mid-way, the next launch resumes from the step it stopped on.
+     */
     suspend fun resetDevice(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (store.baseUrl.isBlank()) return@withContext fail("لازم تحط رابط الخادم الأول")
+        busy(true)
         try {
-            runCatching { api.revoke(store.deviceId) }
+            var record = store.resetRecord
+            if (!record.active) {
+                record = ResetRecord(
+                    phase = ResetPhase.PREPARED,
+                    oldDeviceId = store.deviceId,
+                    oldHouseholdId = store.householdId,
+                    startedAt = System.currentTimeMillis()
+                )
+                store.resetRecord = record
+            }
             stopSync()
+
+            // 1) The relay retires the old identity and proves it with a call signed by the old key.
+            if (ResetLogic.nextStep(record) == ResetStep.CONTACT_SERVER) {
+                val refusal = retireOldIdentity(record)
+                val now = System.currentTimeMillis()
+                record = if (refusal == null) {
+                    ResetLogic.advance(record, ResetEvent.RevokedProof, now)
+                } else if (refusal.network) {
+                    ResetLogic.advance(record, ResetEvent.NetworkFailure, now)
+                } else {
+                    ResetLogic.advance(record, ResetEvent.RevokeRejected(refusal.code, refusal.detail), now)
+                }
+                store.resetRecord = record
+                if (ResetLogic.nextStep(record) != ResetStep.WIPE_LOCAL) {
+                    return@withContext fail(ResetLogic.blockedMessage(record))
+                }
+            }
+
+            // 2) Local wipe. Unreachable without the proof above.
+            val wiped = ResetLogic.advance(record, ResetEvent.LocalWiped, System.currentTimeMillis())
+            if (wiped.phase != ResetPhase.LOCAL_WIPED) {
+                return@withContext fail(ResetLogic.blockedMessage(record))
+            }
+            record = wiped
+            store.resetRecord = record
             store.wipeRegistration()
             PhotoStore.clear(app)
             AvatarStore.clear(app)
-            _state.value = RepoState(
-                baseUrl = store.baseUrl,
-                deviceName = store.deviceName,
-                deviceId = store.deviceId,
-                styleUrl = store.styleUrl,
-                serviceEnabled = store.serviceEnabled
-            )
-            register()
+            _state.value = _state.value.copy(registered = false, childDeviceId = null, events = emptyList())
+            refreshFromStore()
+
+            // 3) The new identity on the relay, with the same Keystore key.
+            val res = api.register(store.deviceName.ifBlank { "أب" })
+            if (res.code != 201 && res.code != 409) {
+                val failed = ResetLogic.advance(
+                    record,
+                    ResetEvent.RegisterFailed(res.code, res.message()),
+                    System.currentTimeMillis()
+                )
+                store.resetRecord = failed
+                return@withContext fail(failed.lastError ?: "التسجيل الجديد فشل")
+            }
+            val newHousehold = res.json?.optString("household_id").orEmpty()
+            if (newHousehold.isNotBlank()) store.householdId = newHousehold
+            record = ResetLogic.advance(record, ResetEvent.Registered, System.currentTimeMillis())
+            record = record.copy(needsRepair = ResetLogic.needsRepair(record.oldHouseholdId, store.householdId))
+
+            // 4) Finish: the record is cleared only once the new identity is registered.
+            store.registered = true
+            store.resetRecord = ResetRecord()
+            refreshFromStore()
+            _state.value = _state.value.copy(message = ResetLogic.doneMessage(record))
+            startSync()
+            refresh()
+            Result.success(Unit)
         } catch (e: Exception) {
             fail("إعادة الضبط فشلت: ${e.message}")
+        } finally {
+            busy(false)
         }
+    }
+
+    /** A refusal from the relay, or a network failure (code 0), with the words to show. */
+    private class RetireRefusal(val code: Int, val detail: String, val network: Boolean)
+
+    /**
+     * Retires the old identity on the relay. Returns null only when the relay proved it.
+     *
+     * `/v1/device/rotate` is the atomic route: one household, one key rotation, the children stay.
+     * When it is not deployed yet (404/405) the app falls back to `/v1/revoke`, which does accept a
+     * device revoking itself, and then proves the result with a signed call: only `403 device_revoked`
+     * counts as proof, because a route that silently no-ops would answer 200 as well.
+     */
+    private fun retireOldIdentity(record: ResetRecord): RetireRefusal? {
+        val rotate = try {
+            api.rotateDevice()
+        } catch (e: Exception) {
+            return RetireRefusal(0, e.message ?: "network", true)
+        }
+        if (rotate.ok) return null
+        if (rotate.code != 404 && rotate.code != 405) {
+            return RetireRefusal(rotate.code, rotate.message(), false)
+        }
+        val revoke = try {
+            api.revokeSelf(record.oldDeviceId)
+        } catch (e: Exception) {
+            return RetireRefusal(0, e.message ?: "network", true)
+        }
+        if (!revoke.ok && revoke.code != 404) {
+            return RetireRefusal(revoke.code, revoke.message(), false)
+        }
+        val proof = try {
+            api.protection()
+        } catch (e: Exception) {
+            return RetireRefusal(0, e.message ?: "network", true)
+        }
+        if (proof.code != 403) {
+            return RetireRefusal(proof.code, "الخادم لسه بيقبل هوية الجهاز القديمة", false)
+        }
+        return null
     }
 
     /* ----------------------------------------------------------------- events */
@@ -361,7 +516,7 @@ class ParentRepository private constructor(private val app: Context) {
     suspend fun refresh() = withContext(Dispatchers.IO) {
         refreshLock.withLock {
             if (!store.registered || store.baseUrl.isBlank()) return@withLock
-            val since = if (store.lastEventTs <= 0L) 0L else (store.lastEventTs - 2L).coerceAtLeast(0L)
+            val since = EventCursor.windowStart(store.lastEventTs)
             val res = try {
                 api.events(since)
             } catch (e: Exception) {
@@ -392,7 +547,8 @@ class ParentRepository private constructor(private val app: Context) {
             // discovered if the parent happens to open the blocking screen.
             if (now - lastCommandsTry > 60_000L) {
                 lastCommandsTry = now
-                refreshBlockCommands()
+                val target = selectedChild()
+                if (!target.isNullOrBlank()) refreshBlockCommands(target)
             }
 
             val array = res.json?.optJSONArray("events") ?: return@withLock
@@ -493,9 +649,7 @@ class ParentRepository private constructor(private val app: Context) {
         store.lastEventTs = maxOf(store.lastEventTs, createdAt)
         _state.value = derived(
             _state.value.copy(
-                events = merged,
-                lastPhotoPath = path ?: _state.value.lastPhotoPath,
-                lastPhotoAt = createdAt
+                events = merged
             ),
             merged
         )
@@ -568,9 +722,7 @@ class ParentRepository private constructor(private val app: Context) {
                 children = devices,
                 selectedChildId = selected?.id,
                 childDeviceId = selected?.id,
-                childName = selected?.name ?: store.childName,
-                battery = selected?.battery ?: _state.value.battery,
-                locked = selected?.locked ?: _state.value.locked
+                childName = selected?.name ?: store.childName
             )
             Result.success(Unit)
         } catch (e: Exception) {
@@ -650,16 +802,20 @@ class ParentRepository private constructor(private val app: Context) {
      * GET /v1/apps for the selected child: the apps that child's phone reported. Nothing is invented
      * when the list is empty — the screen says the phone has not uploaded one yet.
      */
-    suspend fun refreshApps(): Result<Unit> = withContext(Dispatchers.IO) {
-        val child = _state.value.selectedChildId ?: store.childDeviceId
-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+    suspend fun refreshApps(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
         if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
         try {
-            val res = api.apps(child)
+            val res = api.apps(deviceId)
             if (!res.ok) return@withContext fail("قراءة تطبيقات الموبايل فشلت: ${res.message()}")
+            val apps = BlockLogic.parseApps(res.json)
+            val at = res.json?.optLong("updated_at", 0L) ?: 0L
+            val selected = deviceId == selectedChild()
             _state.value = _state.value.copy(
-                apps = BlockLogic.parseApps(res.json),
-                appsAt = res.json?.optLong("updated_at", 0L) ?: 0L
+                appsByChild = _state.value.appsByChild + (deviceId to apps),
+                appsAtByChild = _state.value.appsAtByChild + (deviceId to at),
+                apps = if (selected) apps else _state.value.apps,
+                appsAt = if (selected) at else _state.value.appsAt
             )
             Result.success(Unit)
         } catch (e: Exception) {
@@ -668,16 +824,19 @@ class ParentRepository private constructor(private val app: Context) {
     }
 
     /** GET /v1/commands for the selected child, so the screen knows what is blocked right now. */
-    suspend fun refreshBlockCommands(): Result<Unit> = withContext(Dispatchers.IO) {
-        val child = _state.value.selectedChildId ?: store.childDeviceId
-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+    suspend fun refreshBlockCommands(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (deviceId.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
         if (store.baseUrl.isBlank()) return@withContext fail("مفيش رابط خادم محفوظ")
         try {
-            val res = api.commands(child)
+            val res = api.commands(deviceId)
             if (!res.ok) return@withContext fail("قراءة أوامر الحجب فشلت: ${res.message()}")
             val commands = BlockLogic.parseCommands(res.json)
-            _state.value = _state.value.copy(blockCommands = commands)
-            announceCommandChanges(commands, child)
+            val selected = deviceId == selectedChild()
+            _state.value = _state.value.copy(
+                blockCommandsByChild = _state.value.blockCommandsByChild + (deviceId to commands),
+                blockCommands = if (selected) commands else _state.value.blockCommands
+            )
+            announceCommandChanges(commands, deviceId)
             Result.success(Unit)
         } catch (e: Exception) {
             fail("قراءة أوامر الحجب فشلت: ${e.message}")
@@ -709,14 +868,14 @@ class ParentRepository private constructor(private val app: Context) {
      * Blocks one app for a duration. A null [minutes] means "until the parent lifts it", which is the
      * only case the phone cannot end by itself, so the screen always offers the unblock for it.
      */
-    suspend fun blockApp(packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
-        val child = _state.value.selectedChildId ?: store.childDeviceId
-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+    suspend fun blockApp(deviceId: String, packageName: String, minutes: Int?): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = deviceId
+        if (child.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
         try {
             val until = BlockLogic.untilFor(minutes, System.currentTimeMillis())
             val res = api.blockCommand(BlockLogic.blockBody(child, packageName, until))
             if (!res.ok) return@withContext fail(blockError(res))
-            refreshBlockCommands()
+            refreshBlockCommands(child)
             Result.success(Unit)
         } catch (e: Exception) {
             fail("إرسال أمر الحجب فشل: ${e.message}")
@@ -724,13 +883,13 @@ class ParentRepository private constructor(private val app: Context) {
     }
 
     /** Lifts a block now. The relay cancels a pending block for the same app before it is delivered. */
-    suspend fun unblockApp(packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val child = _state.value.selectedChildId ?: store.childDeviceId
-        if (child.isNullOrBlank()) return@withContext fail("مفيش جهاز طفل محدد")
+    suspend fun unblockApp(deviceId: String, packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val child = deviceId
+        if (child.isBlank()) return@withContext fail("مفيش جهاز طفل محدد")
         try {
             val res = api.blockCommand(BlockLogic.unblockBody(child, packageName))
             if (!res.ok) return@withContext fail(blockError(res))
-            refreshBlockCommands()
+            refreshBlockCommands(child)
             Result.success(Unit)
         } catch (e: Exception) {
             fail("إلغاء الحجب فشل: ${e.message}")
@@ -764,6 +923,13 @@ class ParentRepository private constructor(private val app: Context) {
             rememberNames(protection.children.map { it.deviceId to it.name })
             announceRelinkClaims(protection)
 
+            // The relay keeps up to 50 historical transitions. On the first sync they are history,
+            // not news: the parent must not be woken for a change that happened before this phone
+            // ever asked.
+            if (!store.protectionAlertsInitialized) {
+                store.protectionNotifiedAt = protection.alerts.maxOfOrNull { it.ts } ?: 0L
+                store.protectionAlertsInitialized = true
+            }
             val fresh = ProtectionLogic.newAlerts(protection.alerts, store.protectionNotifiedAt)
             for (alert in fresh) {
                 val title = ProtectionLogic.alertTitle(alert) ?: continue
@@ -965,7 +1131,6 @@ class ParentRepository private constructor(private val app: Context) {
                         childDeviceId = null,
                         pairCode = null,
                         events = emptyList(),
-                        lastPhotoPath = null,
                         message = "اتحذف جهاز الابنة وبياناته."
                     )
                 }
@@ -991,12 +1156,18 @@ class ParentRepository private constructor(private val app: Context) {
         store.childDeviceId = deviceId
         val child = _state.value.children.firstOrNull { it.id == deviceId }
         if (child?.name != null) store.childName = child.name
+        val zone = _state.value.zones[deviceId]
         _state.value = _state.value.copy(
             selectedChildId = deviceId,
             childDeviceId = deviceId,
             childName = child?.name ?: _state.value.childName,
-            battery = child?.battery,
-            locked = child?.locked
+            // The single slots below are a projection of this one child, filled from her own keys.
+            apps = _state.value.appsByChild[deviceId].orEmpty(),
+            appsAt = _state.value.appsAtByChild[deviceId] ?: 0L,
+            blockCommands = _state.value.blockCommandsByChild[deviceId].orEmpty(),
+            zoneLat = zone?.lat,
+            zoneLon = zone?.lon,
+            zoneRadiusM = zone?.radiusM ?: 300
         )
     }
 
@@ -1036,7 +1207,6 @@ class ParentRepository private constructor(private val app: Context) {
                 selectedChildId = next,
                 childDeviceId = next,
                 childName = remaining.firstOrNull { it.id == next }?.name,
-                lastPhotoPath = null,
                 pairCode = null
             ),
             kept
@@ -1061,29 +1231,12 @@ class ParentRepository private constructor(private val app: Context) {
 
 
     private fun derived(base: RepoState, events: List<AmEvent>): RepoState {
-        val location = events.firstOrNull { it.type == "location" }
-        val status = events.firstOrNull { it.type == "status" }
-        val photo = events.firstOrNull { it.type == "photo" && it.photoPath != null }
-        // Only when nothing is selected yet: a child that happens to post must never change which
-        // child the parent is looking at.
+        // Nothing per-child is written here: every child's battery, location and photo live in her
+        // own ChildView, built from her own events. One slot filled from "the newest event of any
+        // child" is exactly how one child's data ends up under another child's name.
         val child = events.firstOrNull { it.deviceId.isNotBlank() && it.deviceId != store.deviceId }?.deviceId
-
         if (child != null && store.childDeviceId == null) store.childDeviceId = child
-
-        val lat = location?.payload.num("lat")
-        val lon = location?.payload.num("lon")
-
-        return base.copy(
-            childDeviceId = store.childDeviceId,
-            location = if (lat != null && lon != null) GeoPoint(lat, lon) else base.location,
-            locationAt = location?.createdAt ?: base.locationAt,
-            locationAccuracy = location?.payload.num("accuracy") ?: base.locationAccuracy,
-            battery = status?.payload.int("battery") ?: base.battery,
-            locked = status?.payload.bool("locked") ?: base.locked,
-            statusAt = status?.createdAt ?: base.statusAt,
-            lastPhotoPath = photo?.photoPath ?: base.lastPhotoPath,
-            lastPhotoAt = photo?.createdAt ?: base.lastPhotoAt
-        )
+        return base.copy(childDeviceId = store.childDeviceId)
     }
 
     /**
@@ -1197,6 +1350,9 @@ class ParentRepository private constructor(private val app: Context) {
     }
 
     companion object {
+        /** Protection is a small signed GET; a minute is often enough and never hides a real change. */
+        private const val PROTECTION_POLL_MS = 60_000L
+
         @Volatile
         private var instance: ParentRepository? = null
 

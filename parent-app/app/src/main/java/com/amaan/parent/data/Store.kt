@@ -123,6 +123,45 @@ class Store(context: Context) {
         get() = p.getString(KEY_EVENTS, null)
         set(value) = p.edit().putString(KEY_EVENTS, value).apply()
 
+    /** The safe zone of every child, keyed by device id. See [ChildZones]. */
+    var zones: String?
+        get() = p.getString(KEY_ZONES, null)
+        set(value) = p.edit().putString(KEY_ZONES, value).apply()
+
+    /** The household the relay put this device in. A reset that changes it means the children are gone. */
+    var householdId: String
+        get() = p.getString(KEY_HOUSEHOLD, "") ?: ""
+        set(value) = p.edit().putString(KEY_HOUSEHOLD, value).apply()
+
+    /** False until the first protection answer has set the notification cursor; see refreshProtection. */
+    var protectionAlertsInitialized: Boolean
+        get() = p.getBoolean(KEY_PROTECTION_INITIALIZED, false)
+        set(value) = p.edit().putBoolean(KEY_PROTECTION_INITIALIZED, value).apply()
+
+    /**
+     * The unfinished reset, if any. Written before every step so a phone that dies mid-reset resumes
+     * where it stopped instead of starting over or staying stranded on the relay.
+     */
+    var resetRecord: ResetRecord
+        get() = ResetRecord(
+            phase = ResetPhase.of(p.getString(KEY_RESET_PHASE, null)),
+            oldDeviceId = p.getString(KEY_RESET_OLD_DEVICE, "") ?: "",
+            oldHouseholdId = p.getString(KEY_RESET_OLD_HOUSEHOLD, "") ?: "",
+            startedAt = p.getLong(KEY_RESET_STARTED, 0L),
+            attempts = p.getInt(KEY_RESET_ATTEMPTS, 0),
+            lastError = p.getString(KEY_RESET_ERROR, null),
+            needsRepair = p.getBoolean(KEY_RESET_REPAIR, false)
+        )
+        set(value) = p.edit()
+            .putString(KEY_RESET_PHASE, value.phase.persisted)
+            .putString(KEY_RESET_OLD_DEVICE, value.oldDeviceId)
+            .putString(KEY_RESET_OLD_HOUSEHOLD, value.oldHouseholdId)
+            .putLong(KEY_RESET_STARTED, value.startedAt)
+            .putInt(KEY_RESET_ATTEMPTS, value.attempts)
+            .putString(KEY_RESET_ERROR, value.lastError)
+            .putBoolean(KEY_RESET_REPAIR, value.needsRepair)
+            .apply()
+
     fun clearPairing() {
         p.edit()
             .putString(KEY_CHILD_ID, null)
@@ -164,5 +203,15 @@ class Store(context: Context) {
         private const val KEY_LOCK_UNLOCKED_AT = "lock_unlocked_at"
         private const val KEY_STYLE = "style_url"
         private const val KEY_EVENTS = "events_cache"
+        private const val KEY_ZONES = "child_zones"
+        private const val KEY_HOUSEHOLD = "household_id"
+        private const val KEY_PROTECTION_INITIALIZED = "protection_alerts_initialized"
+        private const val KEY_RESET_PHASE = "reset_phase"
+        private const val KEY_RESET_OLD_DEVICE = "reset_old_device"
+        private const val KEY_RESET_OLD_HOUSEHOLD = "reset_old_household"
+        private const val KEY_RESET_STARTED = "reset_started"
+        private const val KEY_RESET_ATTEMPTS = "reset_attempts"
+        private const val KEY_RESET_ERROR = "reset_error"
+        private const val KEY_RESET_REPAIR = "reset_needs_repair"
     }
 }

@@ -1,0 +1,159 @@
+name: release-sign
+
+# Manual only. Builds the release APKs of both apps, signs them with the project's own keystores
+# and keeps them as artifacts. It does NOT create a release, upload anything public, or publish an
+# APK: publishing stays a separate, deliberate step.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   CHILD_KEYSTORE_B64        base64 of amaan-child-2027.jks
+#   CHILD_KEYSTORE_PASSWORD   the store/key password for that keystore
+#   CHILD_KEY_ALIAS           amaan-child
+#   PARENT_KEYSTORE_B64       base64 of amaan-parent-2027.jks
+#   PARENT_KEYSTORE_PASSWORD  the store/key password for that keystore
+#   PARENT_KEY_ALIAS          amaan-parent
+#
+# Nothing here is committed: the keystores are written to $RUNNER_TEMP only, and removed at the end
+# of the job whatever happens.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "versionCode لتطبيق الطفل (لازم يكون أكبر من آخر نسخة منشورة)"
+        required: true
+        default: "15"
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  # Fingerprints of the certificates this project signs with (see SIGNING.md).
+  CHILD_CERT_SHA256: "2D:6F:5E:E5:88:5B:3F:A2:D1:16:A4:C4:D9:74:56:C9:53:3C:C6:0E:0F:CA:7D:6E:4D:E2:23:2C:62:CB:00:BE"
+  PARENT_CERT_SHA256: "DE:2D:88:36:11:4A:65:E4:E7:86:ED:AF:82:7A:1B:2C:4D:7B:E3:9E:CC:12:EC:B9:69:E3:37:6E:F6:D8:E6:0A"
+
+jobs:
+  signed-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+
+      # child-app compiles against 36, parent-app against 35.
+      - name: Install Android platforms and build tools
+        run: |
+          yes | sdkmanager "platforms;android-36" "platforms;android-35" \
+                            "build-tools;36.0.0" "build-tools;35.0.0"
+
+      - name: Check the signing secrets are present
+        env:
+          CHILD_B64: ${{ secrets.CHILD_KEYSTORE_B64 }}
+          CHILD_PASS: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
+          PARENT_B64: ${{ secrets.PARENT_KEYSTORE_B64 }}
+          PARENT_PASS: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          missing=0
+          for v in CHILD_B64 CHILD_PASS PARENT_B64 PARENT_PASS; do
+            if [ -z "${!v}" ]; then echo "::error::secret for $v is empty"; missing=1; fi
+          done
+          if [ "$missing" = "1" ]; then
+            echo "::error::Add the keystore secrets before running this workflow. A build without them is debug-signed and must not be published."
+            exit 1
+          fi
+
+      - name: Write the keystores for this run only
+        env:
+          CHILD_B64: ${{ secrets.CHILD_KEYSTORE_B64 }}
+          PARENT_B64: ${{ secrets.PARENT_KEYSTORE_B64 }}
+        run: |
+          set -e
+          umask 077
+          printf '%s' "$CHILD_B64"  | base64 -d > "$RUNNER_TEMP/amaan-child-2027.jks"
+          printf '%s' "$PARENT_B64" | base64 -d > "$RUNNER_TEMP/amaan-parent-2027.jks"
+          keytool -list -keystore "$RUNNER_TEMP/amaan-child-2027.jks" \
+            -alias "${{ secrets.CHILD_KEY_ALIAS }}" \
+            -storepass "${{ secrets.CHILD_KEYSTORE_PASSWORD }}" > /dev/null
+          keytool -list -keystore "$RUNNER_TEMP/amaan-parent-2027.jks" \
+            -alias "${{ secrets.PARENT_KEY_ALIAS }}" \
+            -storepass "${{ secrets.PARENT_KEYSTORE_PASSWORD }}" > /dev/null
+          echo "both keystores open with the stored passwords"
+
+      - name: Build and sign the child release APK
+        working-directory: child-app
+        env:
+          AMAAN_KEYSTORE_PATH: ${{ runner.temp }}/amaan-child-2027.jks
+          AMAAN_STORE_PASSWORD: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
+          AMAAN_KEY_ALIAS: ${{ secrets.CHILD_KEY_ALIAS }}
+          AMAAN_KEY_PASSWORD: ${{ secrets.CHILD_KEYSTORE_PASSWORD }}
+          AMAAN_VERSION_CODE: ${{ inputs.version_code }}
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify the child certificate
+        run: |
+          set -e
+          APK=$(ls child-app/app/build/outputs/apk/release/*.apk | head -1)
+          echo "apk: $APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/child-certs.txt
+          grep -q "$CHILD_CERT_SHA256" /tmp/child-certs.txt || {
+            echo "::error::the child APK is not signed with the project certificate ($CHILD_CERT_SHA256)"
+            exit 1
+          }
+          sha256sum "$APK" | tee /tmp/child-sha.txt
+
+      - name: Build and sign the parent release APK
+        working-directory: parent-app
+        env:
+          AMAAN_PARENT_KEYSTORE_PATH: ${{ runner.temp }}/amaan-parent-2027.jks
+          AMAAN_PARENT_STORE_PASSWORD: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
+          AMAAN_PARENT_KEY_ALIAS: ${{ secrets.PARENT_KEY_ALIAS }}
+          AMAAN_PARENT_KEY_PASSWORD: ${{ secrets.PARENT_KEYSTORE_PASSWORD }}
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify the parent certificate
+        run: |
+          set -e
+          APK=$(ls parent-app/app/build/outputs/apk/release/*.apk | head -1)
+          echo "apk: $APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/parent-certs.txt
+          grep -q "$PARENT_CERT_SHA256" /tmp/parent-certs.txt || {
+            echo "::error::the parent APK is not signed with the project certificate ($PARENT_CERT_SHA256)"
+            exit 1
+          }
+          sha256sum "$APK" | tee /tmp/parent-sha.txt
+
+      - name: Report what was built
+        run: |
+          cat /tmp/child-sha.txt /tmp/parent-sha.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging child-app/app/build/outputs/apk/release/*.apk | head -1
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging parent-app/app/build/outputs/apk/release/*.apk | head -1
+
+      - name: Upload the signed APKs (7 days, artifacts only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: amaan-signed-release
+          path: |
+            child-app/app/build/outputs/apk/release/*.apk
+            parent-app/app/build/outputs/apk/release/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Remove the keystores
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/amaan-child-2027.jks" "$RUNNER_TEMP/amaan-parent-2027.jks"
+          rm -f /tmp/child-certs.txt /tmp/parent-certs.txt

@@ -107,11 +107,14 @@ class AmaanApi(private val store: Store) {
     /** Present once the relay exposes it; a 404 just means we fall back to the first event. */
     fun household(): Res = call("GET", "/v1/household")
 
-    fun command(type: String, payload: JSONObject?): Res {
-        // The relay no longer assumes one child per household: every command names its target.
-        val child = store.childDeviceId
-        if (child.isNullOrBlank()) return Res(409, null, "no child device known yet")
-        return sendSignedCommand(type, child, payload)
+    /**
+     * A command for exactly one child. The target is a parameter, never a stored "current child":
+     * a command addressed to whoever happens to be selected is how a child's phone gets an order
+     * meant for her sibling.
+     */
+    fun command(deviceId: String, type: String, payload: JSONObject?): Res {
+        if (deviceId.isBlank()) return Res(409, null, "no child device known yet")
+        return sendSignedCommand(type, deviceId, payload)
     }
 
     /**
@@ -145,9 +148,22 @@ class AmaanApi(private val store: Store) {
         return call("POST", "/v1/command", body.toString().toByteArray(Charsets.UTF_8))
     }
 
+    /** Revokes a CHILD device. The relay answers not_a_child_device for any other target. */
     fun revoke(deviceId: String): Res {
         val body = JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8)
         return call("POST", "/v1/device/revoke", body)
+    }
+
+    /**
+     * The parent retiring its own identity in place: the relay revokes the old key and puts the new
+     * device in the same household in one step. 404 means the relay does not have the route yet.
+     */
+    fun rotateDevice(): Res = call("POST", "/v1/device/rotate", "{}".toByteArray())
+
+    /** The compat route, which does accept a device revoking itself. Used only as the fallback. */
+    fun revokeSelf(deviceId: String): Res {
+        val body = JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8)
+        return call("POST", "/v1/revoke", body)
     }
 
     /** The paired child as the relay sees it: battery, locked screen, last seen. */

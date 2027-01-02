@@ -174,7 +174,10 @@ fun RootScreen(repo: ParentRepository) {
     }
 
     val kids = ChildViews.all(state.children, state.events, state.deviceId)
+
     val selected = kids.firstOrNull { it.id == state.selectedChildId } ?: kids.firstOrNull()
+    // The child every command on this screen is addressed to: the one being shown, by id.
+    val shownChildId = (kids.firstOrNull { it.id == state.selectedChildId } ?: selected)?.id.orEmpty()
 
     // Nothing of the household is drawn while the app is locked: not the map, not the tabs, not the
     // child's name. The sync above keeps running, so notifications still arrive.
@@ -225,9 +228,13 @@ fun RootScreen(repo: ParentRepository) {
                 route == "child" -> ChildDetailScreen(
                     state = state,
                     child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
-                    onCommand = { type -> scope.launch { repo.sendCommand(type) } },
-                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
-                    onClearZone = { scope.launch { repo.clearZone() } },
+                    onCommand = { type ->
+                        scope.launch { repo.sendCommand(shownChildId, type) }
+                    },
+                    onSetZone = { lat, lon, radius ->
+                        scope.launch { repo.setZone(shownChildId, lat, lon, radius) }
+                    },
+                    onClearZone = { scope.launch { repo.clearZone(shownChildId) } },
                     onUnpair = { scope.launch { repo.unpair() } },
                     onOpenPhoto = { path ->
                         photoPath = path
@@ -236,8 +243,8 @@ fun RootScreen(repo: ParentRepository) {
                     onOpenBlock = {
                         route = "block"
                         scope.launch {
-                            repo.refreshApps()
-                            repo.refreshBlockCommands()
+                            repo.refreshApps(shownChildId)
+                            repo.refreshBlockCommands(shownChildId)
                         }
                     },
                     onBack = { route = "main" }
@@ -246,8 +253,10 @@ fun RootScreen(repo: ParentRepository) {
                 route == "map" -> MapScreen(
                     state = state,
                     child = kids.firstOrNull { it.id == state.selectedChildId } ?: selected,
-                    onSetZone = { lat, lon, radius -> scope.launch { repo.setZone(lat, lon, radius) } },
-                    onClearZone = { scope.launch { repo.clearZone() } }
+                    onSetZone = { lat, lon, radius ->
+                        scope.launch { repo.setZone(shownChildId, lat, lon, radius) }
+                    },
+                    onClearZone = { scope.launch { repo.clearZone(shownChildId) } }
                 )
 
                 route == "children" -> ChildrenTab(
@@ -283,12 +292,12 @@ fun RootScreen(repo: ParentRepository) {
                     onBack = { route = "child" },
                     onRefresh = {
                         scope.launch {
-                            repo.refreshApps()
-                            repo.refreshBlockCommands()
+                            repo.refreshApps(shownChildId)
+                            repo.refreshBlockCommands(shownChildId)
                         }
                     },
-                    onBlock = { pkg, minutes -> scope.launch { repo.blockApp(pkg, minutes) } },
-                    onUnblock = { pkg -> scope.launch { repo.unblockApp(pkg) } }
+                    onBlock = { pkg, minutes -> scope.launch { repo.blockApp(shownChildId, pkg, minutes) } },
+                    onUnblock = { pkg -> scope.launch { repo.unblockApp(shownChildId, pkg) } }
                 )
 
                 route == "protection" -> ProtectionScreen(

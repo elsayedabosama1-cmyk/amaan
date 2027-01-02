@@ -246,8 +246,10 @@ object BlockLogic {
             )
             BlockState.ACTIVE -> CommandNotice(
                 title = if (lifting) "تم إلغاء حجب «$app»" else "تم حجب «$app»",
+                // The app is named by its visible label, never by the package name; a package
+                // without a label falls back to the package itself.
                 text = if (lifting) "«$app» بقى متاح تاني على موبايل $who."
-                else "الحجب اتفعّل على موبايل $who.",
+                else "الحجب اتفعّل على موبايل $who — $app.",
                 tag = cmd.id.hashCode()
             )
             BlockState.FAILED -> CommandNotice(

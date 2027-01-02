@@ -1,5 +1,8 @@
 package com.amaan.parent.data
 
+/** One child's safe zone: the circle the parent drew for that device alone. */
+data class ChildZone(val lat: Double, val lon: Double, val radiusM: Int)
+
 /** Everything the screens render. One source of truth for the app. */
 data class RepoState(
     val baseUrl: String = "",
@@ -41,20 +44,27 @@ data class RepoState(
     val relinkDeviceId: String? = null,
     val relinkExpiresAt: Long = 0L,
     val storage: RepoLogic.Storage? = null,
-    val location: GeoPoint? = null,
-    val locationAt: Long = 0L,
-    val locationAccuracy: Double? = null,
-    val battery: Int? = null,
-    val locked: Boolean? = null,
-    val statusAt: Long = 0L,
+    /**
+     * Per-child data, keyed by the child's device id. Nothing here is ever read across children:
+     * every command and every cached answer names the child it belongs to.
+     */
+    val appsByChild: Map<String, List<AppEntry>> = emptyMap(),
+    val appsAtByChild: Map<String, Long> = emptyMap(),
+    val blockCommandsByChild: Map<String, List<BlockCommand>> = emptyMap(),
+    val zones: Map<String, ChildZone> = emptyMap(),
     val zoneLat: Double? = null,
     val zoneLon: Double? = null,
     val zoneRadiusM: Int = 300,
     val events: List<AmEvent> = emptyList(),
-    val lastPhotoPath: String? = null,
-    val lastPhotoAt: Long = 0L,
     val styleUrl: String = Store.DEFAULT_STYLE,
     val serviceEnabled: Boolean = true
 ) {
     val paired: Boolean get() = childDeviceId != null
+
+    fun zoneFor(childId: String?): ChildZone? = childId?.let { zones[it] }
+
+    fun appsFor(childId: String?): List<AppEntry> = childId?.let { appsByChild[it] }.orEmpty()
+
+    fun blockCommandsFor(childId: String?): List<BlockCommand> =
+        childId?.let { blockCommandsByChild[it] }.orEmpty()
 }
