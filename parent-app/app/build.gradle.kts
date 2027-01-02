@@ -27,12 +27,12 @@ val parentSigningReady = parentKeyStorePath != null && parentKeyStorePassword !=
 
 android {
     namespace = "com.amaan.parent"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.amaan.parent"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 14
         versionName = "1.3.2"
         resourceConfigurations += listOf("ar", "en")
