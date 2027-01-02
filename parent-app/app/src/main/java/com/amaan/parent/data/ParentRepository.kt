@@ -43,6 +43,7 @@ class ParentRepository private constructor(private val app: Context) {
     private var lastHouseholdTry = 0L
     private var lastChildrenTry = 0L
     private var lastStorageTry = 0L
+    private var lastProtectionTry = 0L
 
     init {
         val cached = loadCachedEvents()
@@ -384,6 +385,12 @@ class ParentRepository private constructor(private val app: Context) {
                 lastStorageTry = now
                 refreshStorage()
             }
+            // Protection is calculated by the relay from its own last-seen records. Refresh it
+            // independently of the event feed so a silent device can still move to paused/stopped.
+            if (now - lastProtectionTry > 60_000L) {
+                lastProtectionTry = now
+                refreshProtection()
+            }
 
             val array = res.json?.optJSONArray("events") ?: return@withLock
             val known = _state.value.events.map { it.id }.toSet()
@@ -640,6 +647,22 @@ class ParentRepository private constructor(private val app: Context) {
                 fail("رفع الصورة فشل: ${e.message}")
             }
         }
+
+    /** GET /v1/protection: the relay, not this phone, decides protected/paused/stopped. */
+    suspend fun refreshProtection(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!store.registered || store.baseUrl.isBlank()) {
+            return@withContext Result.success(Unit)
+        }
+        try {
+            val res = api.protection()
+            if (!res.ok) return@withContext fail("قراءة حالة الحماية فشلت: ${res.message()}")
+            val protection = ProtectionLogic.parse(res.json, System.currentTimeMillis())
+            _state.value = _state.value.copy(protection = protection)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            fail("قراءة حالة الحماية فشلت: ${e.message}")
+        }
+    }
 
     /** GET /v1/storage: how much this household is using on the relay. */
     suspend fun refreshStorage(): Result<Unit> = withContext(Dispatchers.IO) {
