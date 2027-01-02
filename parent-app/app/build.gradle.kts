@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.amaan.parent"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.amaan.parent"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 10
         versionName = "1.1.9"
         resourceConfigurations += listOf("ar", "en")
