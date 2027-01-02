@@ -12,6 +12,9 @@ const TS_WINDOW_SECONDS = 120;
 const CODE_TTL_MS = 10 * 60 * 1000;
 // Commands are actions, not durable policy state. Never deliver an action after it has gone stale.
 const COMMAND_TTL_MS = 24 * 60 * 60 * 1000;
+// A command's own signature is short-lived: the parent signs it for a few minutes, the child
+// refuses anything older, and the relay refuses to forward a signature that outlives that window.
+const COMMAND_MAX_TTL_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I: read out loud without mistakes
 const MAX_PHOTO_BYTES = 400 * 1024;
 const MAX_JSON_BYTES = 32 * 1024;
@@ -411,6 +414,10 @@ async function handleRequest(request, env, ctx) {
         return await nextCommand(env, device);
       case "/v1/command/ack":
         return await ackCommand(env, device, bodyBytes);
+      case "/v1/command/state":
+        return await reportCommandState(request, env, device, bodyBytes);
+      case "/v1/commands":
+        return await listCommands(env, device, url);
       case "/v1/event":
         return await recordEvent(env, device, bodyBytes);
       case "/v1/protection":
@@ -436,7 +443,7 @@ async function handleRequest(request, env, ctx) {
         // old shape, and it keeps the old answer.
         const parsed = parseJson(bodyBytes);
         if (parsed && !parsed.device_id) return await commandCompat(env, device, parsed);
-        return await queueCommand(env, device, bodyBytes);
+        return await queueCommand(env, device, bodyBytes, request);
       }
       case "/v1/children":
         return await listChildren(env, device);
@@ -618,11 +625,19 @@ async function nextCommand(env, device) {
     "UPDATE commands SET acked_at = ?, status = 'expired' WHERE device_id = ? AND acked_at IS NULL AND created_at < ?",
   ).bind(nowMs(), device.id, cutoff).run();
   const row = await env.DB.prepare(
-    "SELECT id, type, payload FROM commands WHERE device_id = ? AND acked_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1",
+    "SELECT id, type, payload, client_id, exp, aud, sig FROM commands WHERE device_id = ? AND acked_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1",
   ).bind(device.id, cutoff).first();
   if (!row) return new Response(null, { status: 204 });
   await env.DB.prepare("UPDATE commands SET attempts = attempts + 1 WHERE id = ?").bind(row.id).run();
-  const command = { id: row.id, type: row.type };
+  // The signature travels with the command: without it the child refuses the command outright.
+  const command = {
+    id: row.id,
+    type: row.type,
+    client_id: row.client_id,
+    exp: row.exp,
+    aud: row.aud,
+    sig: row.sig,
+  };
   if (row.payload) command.payload = JSON.parse(row.payload);
   return json({ command }, 200);
 }
@@ -636,6 +651,68 @@ async function ackCommand(env, device, bodyBytes) {
   ).bind(nowMs(), status, String(body.id), device.id).run();
   // Acking is idempotent: a repeat ack for the same command is not an error, it just changes nothing.
   return json({ ok: true, changed: result.meta ? result.meta.changes : 0 }, 200);
+}
+
+/* --------------------------------------------------------- block command state */
+
+/** The states a block command may be in, exactly as the child reports them. */
+const COMMAND_STATES = ["pending", "received", "active", "expired", "cancelled", "failed"];
+
+/**
+ * The child reports where one of its block commands stands. Only the device the command was
+ * addressed to may move it, and only to a state on the list.
+ */
+async function reportCommandState(request, env, device, bodyBytes) {
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  if (device.role !== "child") return json({ error: "child_only" }, 403);
+  if (!device.household_id) return json({ error: "not_paired" }, 409);
+  const body = parseJson(bodyBytes);
+  if (!body || !body.id) return json({ error: "bad_request" }, 400);
+  const state = String(body.state || "").toLowerCase();
+  if (!COMMAND_STATES.includes(state)) return json({ error: "bad_state" }, 400);
+  const now = nowMs();
+  const reason = body.reason ? String(body.reason).slice(0, 120) : null;
+  // "active" is the moment the block really took effect, so it is stamped once, here.
+  const args = state === "active"
+    ? [state, reason, now, now, String(body.id), device.id]
+    : [state, reason, now, String(body.id), device.id];
+  const sql = "UPDATE command_states SET state = ?, reason = ?, updated_at = ?" +
+    (state === "active" ? ", applied_at = ?" : "") +
+    " WHERE command_id = ? AND device_id = ?";
+  const result = await env.DB.prepare(sql).bind(...args).run();
+  return json({ ok: true, changed: result.meta ? result.meta.changes : 0 }, 200);
+}
+
+/** The parent reads the block history of one of its children, newest first. */
+async function listCommands(env, device, url) {
+  if (device.role !== "parent") return json({ error: "parent_only" }, 403);
+  if (!device.household_id) return json({ commands: [] }, 200);
+  const wanted = url.searchParams.get("device_id") || "";
+  if (!wanted) return json({ error: "bad_request" }, 400);
+  const target = await deviceRow(env, wanted);
+  if (!target || target.household_id !== device.household_id) return json({ error: "not_your_device" }, 403);
+  const wantedState = (url.searchParams.get("state") || "").toLowerCase();
+  const columns = "command_id, type, package, label, until, state, reason, created_at, updated_at, applied_at";
+  const rows = wantedState
+    ? await env.DB.prepare(
+      `SELECT ${columns} FROM command_states WHERE device_id = ? AND household_id = ? AND state = ? ORDER BY created_at DESC LIMIT 200`,
+    ).bind(target.id, device.household_id, wantedState).all()
+    : await env.DB.prepare(
+      `SELECT ${columns} FROM command_states WHERE device_id = ? AND household_id = ? ORDER BY created_at DESC LIMIT 200`,
+    ).bind(target.id, device.household_id).all();
+  const commands = (rows.results || []).map((r) => ({
+    id: r.command_id,
+    type: r.type,
+    package: r.package,
+    label: r.label === undefined ? null : r.label,
+    until: r.until === null || r.until === undefined ? null : Number(r.until),
+    state: r.state,
+    reason: r.reason === undefined ? null : r.reason,
+    created_at: Number(r.created_at),
+    updated_at: Number(r.updated_at),
+    applied_at: r.applied_at === null || r.applied_at === undefined ? null : Number(r.applied_at),
+  }));
+  return json({ commands }, 200);
 }
 
 async function audit(env, householdId, actorDeviceId, action, target, meta) {
@@ -720,7 +797,15 @@ async function deleteDevice(request, env, device, bodyBytes) {
   return json({ deleted: true, device_id: target.id }, 200);
 }
 
-async function queueCommand(env, device, bodyBytes) {
+/**
+ * Queueing a command, as the relay in production does it.
+ *
+ * The command is signed by the parent's phone and the relay only carries the signature through:
+ * it checks that the signature is present, names this relay and has not expired, and it refuses a
+ * repeat of a client id it already stored. Whether the signature is genuine is decided by the
+ * child, which holds the parent's key — the relay cannot decide that for it.
+ */
+async function queueCommand(env, device, bodyBytes, request) {
   if (device.role !== "parent") return json({ error: "parent_only" }, 403);
   const body = parseJson(bodyBytes);
   if (!body || !body.device_id || !body.type) return json({ error: "bad_request" }, 400);
@@ -734,10 +819,76 @@ async function queueCommand(env, device, bodyBytes) {
   if (target.role !== "child") return json({ error: "not_a_child_device" }, 400);
   const revoked = await env.DB.prepare("SELECT revoked_at FROM devices WHERE id = ?").bind(target.id).first();
   if (revoked && revoked.revoked_at) return json({ error: "device_revoked" }, 409);
+
+  const clientId = String(body.client_id || "").trim();
+  const sig = String(body.sig || "").trim();
+  const aud = String(body.aud || "").trim().toLowerCase();
+  const exp = Number(body.exp || 0);
+  if (!clientId || !sig || !aud || !exp) return json({ error: "unsigned_command" }, 400);
+  if (clientId.length > 80 || sig.length > 200 || aud.length > 200) {
+    return json({ error: "bad_command_signature" }, 400);
+  }
+  if (!Number.isFinite(exp)) return json({ error: "bad_expiry" }, 400);
+  const host = new URL(request.url).host.toLowerCase();
+  if (aud !== host) return json({ error: "wrong_audience" }, 400);
+  const now = nowMs();
+  if (exp <= now) return json({ error: "expired_command" }, 409);
+  if (exp - now > COMMAND_MAX_TTL_MS) return json({ error: "ttl_too_long" }, 400);
+  const seen = await env.DB.prepare(
+    "SELECT id FROM commands WHERE household_id = ? AND client_id = ?",
+  ).bind(device.household_id, clientId).first();
+  if (seen) return json({ error: "duplicate_command", id: seen.id }, 409);
+
   const id = newId("cmd");
+  const type = String(body.type).slice(0, 40);
+  const payload = body.payload && typeof body.payload === "object" ? body.payload : null;
+  // A block may only name an app this phone actually listed, and only when the list is not empty:
+  // a household that never turned app sharing on can still block by package.
+  if (type === "block" && payload && payload.package) {
+    const listed = await env.DB.prepare("SELECT COUNT(*) AS n FROM device_apps WHERE device_id = ?")
+      .bind(target.id)
+      .first();
+    if (listed && Number(listed.n) > 0) {
+      const hit = await env.DB.prepare("SELECT package FROM device_apps WHERE device_id = ? AND package = ?")
+        .bind(target.id, String(payload.package))
+        .first();
+      if (!hit) return json({ error: "unknown_package" }, 409);
+    }
+  }
   await env.DB.prepare(
-    "INSERT INTO commands (id, household_id, device_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).bind(id, device.household_id, target.id, String(body.type).slice(0, 40), body.payload ? JSON.stringify(body.payload) : null, nowMs()).run();
+    "INSERT INTO commands (id, household_id, device_id, type, payload, client_id, exp, aud, sig, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).bind(
+    id,
+    device.household_id,
+    target.id,
+    type,
+    payload ? JSON.stringify(payload) : null,
+    clientId,
+    exp,
+    aud,
+    sig,
+    now,
+  ).run();
+  // The block has a state of its own that the parent reads back: pending until the phone reports
+  // otherwise. One row per command id, written here and moved forward by /v1/command/state.
+  if ((type === "block" || type === "unblock") && payload && payload.package) {
+    await env.DB.prepare(
+      "INSERT INTO command_states (command_id, household_id, device_id, issued_by, type, package, label, until, state, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+    ).bind(
+      id,
+      device.household_id,
+      target.id,
+      device.id,
+      type,
+      String(payload.package).slice(0, 200),
+      payload.label ? String(payload.label).slice(0, 120) : null,
+      Number.isFinite(Number(payload.until)) ? Number(payload.until) : null,
+      now,
+      now,
+    ).run();
+  }
   return json({ id }, 201);
 }
 
